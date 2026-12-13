@@ -5,6 +5,8 @@ Knee-safe, full-body strength, fat-loss and rehab tracker. Runs as an installabl
 ## Install on iPhone
 Open the site in **Safari** → **Share** → **Add to Home Screen**, then **open the new icon once while you have signal**. After that first launch it opens full-screen with its own icon and works with no signal.
 
+It keeps itself up to date: each time you open it with signal, it checks for a new version and switches to it within a few seconds, never in the middle of a workout or while you're typing. If something is in progress, the update waits for the next time you open the app, and **New version ready — tap to update** offers it meanwhile.
+
 ### Moving your data from an older copy
 A Home Screen app keeps its **own** storage, separate from Safari and from any other icon, so a new icon starts empty. The easy way: sign in to the cloud on both (see [Sync](#sync-between-the-website-and-the-home-screen-app)), and the new icon fetches everything. Without the cloud:
 1. Open the app **where your data is now** (the old icon or the Safari tab) while online, so it updates.
@@ -60,7 +62,7 @@ The app learns from every logged set (each exercise keeps its last 12 sessions):
 ## Editing the app
 - Edit **`src/index.html`** — the app source (React + JSX in a single file).
 - `index.html` and `sw.js` are **generated**: run `npm run build` after every change and commit the output.
-- Bump `version` in `package.json` for each release. The build stamps it everywhere and gives the service worker a fresh cache, so phones pick up the update the next time they open the app online.
+- Bump `version` in `package.json` for each release. The build stamps it everywhere and gives the service worker a fresh cache. Every copy of the app looks for a new `sw.js` each time it's opened or brought back to the front. The new version installs in the background, and the app reloads into it when that's safe (see APP UPDATES in the source). Copies from before v21.1 don't answer the new service worker's hello, so it reloads them itself.
 
 ```sh
 npm install            # React (vendored into vendor/) + Babel (used by the build)

@@ -480,17 +480,81 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     await ctx.close();
   });
 
-  await test('a new version installs in the background and offers a reload', async () => {
-    const { ctx, page } = await fresh();
+  // ---- app updates ----
+  const swAs = (tag) => fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8').replace(/const CACHE = '([^']+)'/, "const CACHE = '$1-" + tag + "'");
+  const until = async (fn, msg, ms = 15000) => { const t0 = Date.now(); while (!(await fn().catch(() => false))) { if (Date.now() - t0 > ms) throw new Error('timed out: ' + msg); await new Promise(r => setTimeout(r, 100)); } };
+  const reloaded = (page) => until(() => page.evaluate(() => window.__mark !== 1), 'the app did not reload into the new version');
+  const running = (page, tag) => page.evaluate((tag) => caches.keys().then(k => k.some(x => x.endsWith('-' + tag))), tag);
+  const reopen = (page) => page.evaluate(() => { // the app goes to the background and is opened again
+    const set = (v) => { Object.defineProperty(document, 'visibilityState', { value: v, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); };
+    set('hidden'); set('visible');
+  });
+
+  await test('a new version is put in place by itself when the app is opened — never mid-workout; otherwise the next time it is opened', async () => {
+    const { ctx, page, errors } = await fresh();
     await page.evaluate(() => navigator.serviceWorker.ready);
     await page.reload({ waitUntil: 'networkidle' });
-    const sw = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
-    NET.override['/sw.js'] = sw.replace(/const CACHE = '([^']+)'/, "const CACHE = '$1-next'");
-    await page.evaluate(() => navigator.serviceWorker.getRegistration().then(r => r.update()));
-    await page.waitForSelector('.update-pill', { timeout: 15000 });
-    await page.locator('.update-pill').click();
-    await page.waitForSelector('.tabs');
-    delete NET.override['/sw.js'];
+    try {
+      // Just opened: it reloads into the new version without asking
+      await page.evaluate(() => { window.__mark = 1; });
+      NET.override['/sw.js'] = swAs('next1');
+      await page.evaluate(() => navigator.serviceWorker.getRegistration().then(r => r.update()));
+      await reloaded(page);
+      await page.waitForSelector('.tabs');
+      assert(await running(page, 'next1'), 'the new version is not the one running');
+      assert(!(await page.locator('.update-pill').count()), 'still offering an update after putting it in place');
+      // Mid-workout: nothing happens, even when the app has just been brought back to the front
+      await page.evaluate(() => { window.__icShownAt = Date.now() - 60000; });
+      await openDay(page, 'Core Focus');
+      await page.evaluate(() => { window.__mark = 1; });
+      NET.override['/sw.js'] = swAs('next2');
+      await page.evaluate(() => navigator.serviceWorker.getRegistration().then(r => r.update()));
+      await until(() => page.evaluate(() => window.__icUpdateReady === true), 'the second update did not arrive');
+      await reopen(page);
+      await page.waitForTimeout(4500); // longer than the new version waits for an answer before reloading an old copy
+      assert(await page.evaluate(() => window.__mark === 1), 'reloaded in the middle of a workout');
+      // Open a while by the time the workout closes: it offers the update and waits
+      await page.evaluate(() => { window.__icShownAt = Date.now() - 60000; });
+      await back(page);
+      await page.waitForSelector('.update-pill');
+      await page.waitForTimeout(1200);
+      assert(await page.evaluate(() => window.__mark === 1), 'reloaded as the workout closed');
+      // The next time the app is opened, it lands
+      await reopen(page);
+      await reloaded(page);
+      await page.waitForSelector('.tabs');
+      assert(await running(page, 'next2'), 'the second update is not the one running');
+      // Typing holds it as well
+      await tab(page, 'Settings');
+      await page.locator('input').first().focus();
+      await page.evaluate(() => { window.__mark = 1; });
+      NET.override['/sw.js'] = swAs('next3');
+      await page.evaluate(() => navigator.serviceWorker.getRegistration().then(r => r.update()));
+      await until(() => page.evaluate(() => window.__icUpdateReady === true), 'the third update did not arrive');
+      await page.waitForTimeout(1200);
+      assert(await page.evaluate(() => window.__mark === 1), 'reloaded while typing');
+      await page.evaluate(() => document.activeElement.blur());
+      await reloaded(page);
+      assert(await running(page, 'next3'), 'the third update is not the one running');
+    } finally { delete NET.override['/sw.js']; }
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('a copy from before v21.1 (it only offered a button) is reloaded into the new version by the new version itself', async () => {
+    const { ctx, page, errors } = await fresh();
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    await page.reload({ waitUntil: 'networkidle' });
+    // Like an old copy: it doesn't answer the new version's hello, and was opened a while ago
+    await page.evaluate(() => { navigator.serviceWorker.onmessage = null; window.__icShownAt = 0; window.__mark = 1; });
+    try {
+      NET.override['/sw.js'] = swAs('old');
+      await page.evaluate(() => navigator.serviceWorker.getRegistration().then(r => r.update()));
+      await reloaded(page);
+      await page.waitForSelector('.tabs');
+      assert(await running(page, 'old'), 'not reloaded into the new version');
+    } finally { delete NET.override['/sw.js']; }
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
     await ctx.close();
   });
 
