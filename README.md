@@ -12,6 +12,20 @@ A Home Screen app keeps its **own** storage, separate from Safari and from any o
 3. Add the new icon (above), open it, and tap **Paste Backup** on the welcome card (or **Settings → Paste Backup**) → **Restore**. Check your workouts are there.
 4. **Only then** delete the old icon. Removing an icon permanently deletes its data.
 
+## Cloud backup
+**Settings → Cloud Backup**: sign in with the same email and password as BudgetVault (both apps use the one Supabase project). After that the app backs up by itself after every workout and at least twice a day when your data changed, and if you have no signal it waits and sends when you do. On a new phone, tap **Restore From Cloud** on the welcome card.
+
+- Data lives in `public.ironclad_backups`, one immutable snapshot per backup, readable only by your own account (row-level security). The server keeps the newest 30, one a week for six months, and always your most complete one. It allows at most 12 uploads an hour.
+- Sign-in tokens stay on the phone: they are never exported, uploaded or restored.
+- BudgetVault's **Delete account** deletes the shared account, and with it these cloud backups. The data on your phone is not affected.
+
+## Coach
+The app learns from every logged set (each exercise keeps its last 12 sessions):
+- **Targets.** Empty kg/rep boxes show the coach's numbers in grey, and tapping **Log** uses them. The coach adds reps, then weight, in the jumps you actually use. It makes two jumps if you beat the top of the range by 2+ reps, and resets about 10% after two misses or a 3-session stall. A new phase's rep range starts from your estimated max. Band exercises move up a band.
+- **Knee pain rule.** The day after a session that loaded the knee, the Today card asks how the knee is that morning. If it was above 2/5 then, or at the end of the session, knee-loading lifts hold their load. Two flagged sessions in a row make them about 10% lighter. A 3+/5 check-in before a workout makes them about 20% lighter that day.
+- **Readiness** is on the Today card. **Lighter day** takes about 10% off that day's targets.
+- **Pace.** Day cards show how long your sessions really take. **Progress → Coach** sums up what it has learned.
+
 ## Editing the app
 - Edit **`src/index.html`** — the app source (React + JSX in a single file).
 - `index.html` and `sw.js` are **generated**: run `npm run build` after every change and commit the output.
@@ -31,5 +45,5 @@ npm run assets         # re-render icons/ and splash/ from icons/icon.svg
 | `build.js` | Pre-compiles the JSX, stamps the version, writes `index.html` + `sw.js` |
 | `vendor/` | React 18 production builds (served locally so the app works offline) |
 | `manifest.webmanifest`, `icons/`, `splash/` | Home-screen install metadata, icon and launch screens |
-| `tests/e2e.js` | End-to-end tests (install assets, offline, full-body coverage, sessions, backups) |
+| `tests/e2e.js` | End-to-end tests (install assets, offline, full-body coverage, sessions, backups, coach, cloud backup against a mock Supabase) |
 | `tools/` | Asset renderer and the iPhone screen-size list |

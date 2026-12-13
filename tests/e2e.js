@@ -22,6 +22,49 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 
+// Mock Supabase (sign-in + the ironclad_backups table) on its own port, so the app's requests are
+// cross-origin with CORS exactly like the real project. MOCK.offline drops every connection.
+const MOCK = {};
+const mockReset = () => Object.assign(MOCK, { rows: [], nextId: 1, offline: false, expireNext: false, refreshes: 0, calls: [], tokens: new Set(), refreshTokens: new Set() });
+mockReset();
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'apikey, authorization, content-type, prefer', 'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS' };
+const mock = http.createServer((req, res) => {
+  if (MOCK.offline) { req.socket.destroy(); return; }
+  const send = (code, obj) => { res.writeHead(code, Object.assign({ 'Content-Type': 'application/json' }, CORS)); res.end(obj === undefined ? '' : JSON.stringify(obj)); };
+  if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
+  let raw = '';
+  req.on('data', c => { raw += c; });
+  req.on('end', () => {
+    const u = new URL(req.url, 'http://mock');
+    MOCK.calls.push({ method: req.method, path: u.pathname, query: u.search, apikey: req.headers.apikey, auth: req.headers.authorization || '' });
+    if (req.headers.apikey !== 'test-key') return send(401, { message: 'No API key found in request' });
+    const body = raw ? JSON.parse(raw) : null;
+    const issue = () => { const at = 'at-' + Math.random(), rt = 'rt-' + Math.random(); MOCK.tokens.add(at); MOCK.refreshTokens.add(rt); return { access_token: at, refresh_token: rt, token_type: 'bearer', expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, user: { id: 'user-1', email: 'me@example.com' } }; };
+    if (u.pathname === '/auth/v1/token' && u.searchParams.get('grant_type') === 'password') {
+      if (body.email === 'me@example.com' && body.password === 'right-pw') return send(200, issue());
+      return send(400, { code: 400, error_code: 'invalid_credentials', msg: 'Invalid login credentials' });
+    }
+    if (u.pathname === '/auth/v1/token' && u.searchParams.get('grant_type') === 'refresh_token') {
+      if (!MOCK.refreshTokens.has(body.refresh_token)) return send(400, { code: 400, error_code: 'refresh_token_not_found', msg: 'Invalid Refresh Token: Refresh Token Not Found' });
+      MOCK.refreshTokens.delete(body.refresh_token); MOCK.refreshes++;
+      const r = issue(); delete r.user; return send(200, r);
+    }
+    if (u.pathname === '/auth/v1/logout') return send(204);
+    if (u.pathname === '/rest/v1/ironclad_backups') {
+      const tok = (req.headers.authorization || '').replace(/^Bearer /, '');
+      if (!MOCK.tokens.has(tok)) return send(401, { code: 'PGRST301', message: 'JWT expired' });
+      if (MOCK.expireNext) { MOCK.expireNext = false; MOCK.tokens.delete(tok); return send(401, { code: 'PGRST301', message: 'JWT expired' }); }
+      if (req.method === 'POST') { MOCK.rows.push(Object.assign({ id: MOCK.nextId++, created_at: new Date().toISOString() }, body)); return send(201); }
+      if (req.method === 'GET') {
+        const id = u.searchParams.get('id');
+        if (id) { const r = MOCK.rows.find(x => 'eq.' + x.id === id); return send(200, r ? [{ data: r.data }] : []); }
+        return send(200, MOCK.rows.slice().reverse().map(({ data, data_hash, ...meta }) => meta));
+      }
+    }
+    send(404, { message: 'not found' });
+  });
+});
+
 let passed = 0, failed = 0;
 const results = [];
 async function test(name, fn) {
@@ -33,13 +76,16 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
 (async () => {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const BASE = `http://127.0.0.1:${server.address().port}/`;
+  await new Promise(r => mock.listen(0, '127.0.0.1', r));
+  const CLOUD_BASE = `http://127.0.0.1:${mock.address().port}`;
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, args: ['--no-sandbox'] });
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const SHORT = pkg.version.split('.').slice(0, 2).join('.');
 
   // Fresh iPhone-sized context per test group so storage never leaks between tests.
-  const fresh = async (seed) => {
+  const fresh = async (seed, opts = {}) => {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, permissions: ['clipboard-read', 'clipboard-write'] });
+    if (opts.cloud) await ctx.addInitScript(`window.__IC_CLOUD__ = { url: ${JSON.stringify(CLOUD_BASE)}, key: 'test-key' };`);
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
@@ -519,8 +565,303 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     assert(/const CACHE = 'ironclad-[\d.]+-[0-9a-f]{10}'/.test(sw), 'no content hash in cache name');
   });
 
+  // ---------------- coach + workout flow ----------------
+  const ago = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+  const sets3 = (w, reps) => reps.map(r => ({ w: String(w), r: String(r) }));
+  const row = (page, name) => page.locator('.ex-row', { hasText: name }).first();
+  const setRow = (page, i) => page.locator('.log-area .set-row').nth(i);
+  const skipRest = async (page) => { if (await page.locator('.rest-overlay').count()) await page.locator('.rest-overlay .rest-btn', { hasText: 'Skip' }).click(); };
+
+  await test('coach: more reps, then weight in your own jumps; double jump; resets after misses or a stall; new rep range', async () => {
+    const { ctx, page } = await fresh();
+    const r = await page.evaluate(() => {
+      const d = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+      const set = (w, reps) => reps.map(x => ({ w: String(w), r: String(x) }));
+      const T = (log, eid = 'dbbench', reps = '10-12', extra = {}) => { const t = coachTarget(eid, { reps }, { log, knee: { flag: 0 }, ...extra }); return t && { w: t.w, r: t.r, b: t.b, tag: t.tag }; };
+      const one = (w, reps, n = 3) => [{ d: d(n), s: set(w, reps) }];
+      return {
+        reps: T({ dbbench: one(20, [11, 10, 10]) }),
+        add: T({ dbbench: one(20, [12, 12, 12]) }),
+        learned: T({ dbbench: [{ d: d(10), s: set(17.5, [12, 12, 12]) }, ...one(20, [12, 12, 12])] }),
+        double: T({ dbbench: one(20, [14, 14, 14]) }),
+        hold: T({ dbbench: one(20, [9, 8, 8]) }),
+        reset: T({ dbbench: [{ d: d(6), s: set(20, [9, 9, 8]) }, ...one(20, [9, 8, 8])] }),
+        stall: T({ dbbench: [{ d: d(9), s: set(20, [11, 11, 10]) }, { d: d(6), s: set(20, [11, 10, 10]) }, ...one(20, [11, 10, 10])] }),
+        range: T({ trapbar: one(60, [12, 12, 12]) }, 'trapbar', '5-6'),
+        todayOnly: T({ dbbench: [{ d: d(0), s: set(20, [12, 12, 12]) }] }),
+        knee1: T({ trapbar: one(60, [12, 12, 12]) }, 'trapbar', '10-12', { knee: { flag: 1, why: 'Knee 3/5' } }),
+        knee2: T({ trapbar: one(60, [12, 12, 12]) }, 'trapbar', '10-12', { knee: { flag: 2, why: 'Knee 3/5' } }),
+        kneeNotLoading: T({ dbbench: one(20, [12, 12, 12]) }, 'dbbench', '10-12', { knee: { flag: 2, why: 'Knee 3/5' } }),
+        kneeToday: T({ trapbar: one(60, [11, 11, 10]) }, 'trapbar', '10-12', { kneeToday: 3 }),
+        lighter: T({ dbbench: one(20, [12, 12, 12]) }, 'dbbench', '10-12', { lighter: true }),
+        band: T({ bandrow: [{ d: d(3), s: [{ b: 'M', r: '15' }, { b: 'M', r: '15' }] }] }, 'bandrow', '12-15'),
+        timed: T({ plank: one(0, [40, 40]) }, 'plank', '40s'),
+      };
+    });
+    const eq = (k, w, rr, tag) => assert(r[k] && r[k].w === w && r[k].r === rr && r[k].tag === tag, k + ' wrong: ' + JSON.stringify(r[k]));
+    eq('reps', 20, 11, 'reps'); eq('add', 22, 10, 'add'); eq('learned', 22.5, 10, 'add'); eq('double', 24, 10, 'add');
+    eq('hold', 20, 10, 'hold'); eq('reset', 18, 10, 'reset'); eq('stall', 18, 10, 'reset'); eq('range', 67.5, 5, 'start');
+    eq('knee1', 60, 12, 'knee'); eq('knee2', 55, 10, 'knee'); eq('kneeNotLoading', 22, 10, 'add'); eq('kneeToday', 47.5, 11, 'knee'); eq('lighter', 20, 10, 'add');
+    assert(r.todayOnly === null, "today's sets were used as last time");
+    assert(r.band && r.band.b === 'H' && r.band.r === 12 && r.band.tag === 'add', 'band step-up wrong: ' + JSON.stringify(r.band));
+    assert(r.timed === null, 'timed hold got a rep target');
+    await ctx.close();
+  });
+
+  await test('one-tap logging: grey hints are the coach numbers, Log uses them, they never shift mid-workout, the next set follows your weight', async () => {
+    const { ctx, page, errors } = await fresh(`localStorage.setItem('ic17_exLog', JSON.stringify({ dbbench: [{ d: '${ago(3)}', s: ${JSON.stringify(sets3(20, [12, 12, 12]))} }] }))`);
+    await openDay(page, 'Full Body A');
+    await row(page, 'Dumbbell Bench Press').click();
+    assert((await page.locator('.coach-pill').innerText()).includes('22kg × 10'), 'coach pill: ' + await page.locator('.coach-pill').innerText());
+    assert((await page.locator('.coach-why').innerText()).includes('+2kg'), 'no reason shown');
+    const kgIn = setRow(page, 0).locator('input[aria-label="kg"]'), repIn = setRow(page, 0).locator('input[aria-label="reps"]');
+    assert(await kgIn.getAttribute('placeholder') === '22' && await repIn.getAttribute('placeholder') === '10', 'hints not the coach numbers');
+    await kgIn.fill('21');
+    await setRow(page, 0).locator('button', { hasText: 'Log' }).click();
+    const logged = await page.evaluate(() => ({ board: JSON.parse(localStorage.getItem('ic17_dayLog_FullBodyA_p1')).dbbench[0], ex: JSON.parse(localStorage.getItem('ic17_exLog')).dbbench }));
+    assert(logged.board.w === '21' && logged.board.r === '10' && logged.board.done, 'Log did not use the hint: ' + JSON.stringify(logged.board));
+    assert(logged.ex.length === 2 && logged.ex[1].d === await page.evaluate(() => today()) && logged.ex[1].s[0].w === '21', 'set not recorded in exercise history as it was logged');
+    await page.waitForSelector('.rest-overlay');
+    assert((await page.locator('.rest-next').innerText()).includes('Trapbar Deadlift'), 'rest screen does not say what is next');
+    await skipRest(page);
+    await row(page, 'Dumbbell Bench Press').click();
+    assert((await page.locator('.coach-pill').innerText()).includes('22kg × 10'), 'suggestion shifted mid-workout');
+    assert(await setRow(page, 1).locator('input[aria-label="kg"]').getAttribute('placeholder') === '21', 'next set does not follow the weight used');
+    await setRow(page, 0).locator('button', { hasText: 'Undo' }).click();
+    assert(await page.evaluate(() => JSON.parse(localStorage.getItem('ic17_exLog')).dbbench.length === 1), 'undo left the set in exercise history');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test("sets left on the board from an earlier day never count as today's session", async () => {
+    const { ctx, page, errors } = await fresh(`
+      localStorage.setItem('ic17_exLog', JSON.stringify({ dbbench: [{ d: '${ago(2)}', s: ${JSON.stringify(sets3(20, [12, 12, 12]))} }] }));
+      localStorage.setItem('ic17_dayLog_FullBodyA_p1', JSON.stringify({ dbbench: [{ w: '20', r: '12', done: true }, { w: '20', r: '12', done: true }] }));`);
+    await openDay(page, 'Full Body A');
+    await row(page, 'Dumbbell Bench Press').click();
+    await setRow(page, 2).locator('input[aria-label="kg"]').fill('22');
+    await setRow(page, 2).locator('input[aria-label="reps"]').fill('10');
+    await setRow(page, 2).locator('button', { hasText: 'Log' }).click();
+    const ex = await page.evaluate(() => JSON.parse(localStorage.getItem('ic17_exLog')).dbbench);
+    assert(ex.length === 2 && ex[1].s.length === 1 && ex[1].s[0].w === '22', "old board sets recorded as today's: " + JSON.stringify(ex));
+    const board = await page.evaluate(() => JSON.parse(localStorage.getItem('ic17_dayLog_FullBodyA_p1')).dbbench);
+    assert(board[2].at === await page.evaluate(() => today()) && !board[0].at, 'done day not stamped: ' + JSON.stringify(board));
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('rest timer keeps real time when the phone locks, and shows the next set', async () => {
+    const { ctx, page } = await fresh();
+    await openDay(page, 'Full Body A');
+    await row(page, 'Trapbar Deadlift').click();
+    await logOpenSet(page);
+    await logOpenSet(page);
+    await page.waitForSelector('.rest-overlay');
+    const before = parseInt(await page.locator('.rest-overlay .big').innerText());
+    await page.evaluate(() => { const real = Date.now; Date.now = () => real() + 30000; }); // 30s pass while the screen is off
+    await page.waitForTimeout(600);
+    const after = parseInt(await page.locator('.rest-overlay .big').innerText());
+    assert(before >= 44 && after <= before - 29, `rest did not catch up: ${before} -> ${after}`);
+    const nx = await page.locator('.rest-next').innerText();
+    assert(nx.includes('Trapbar Deadlift') && nx.includes('Set 2 of 3'), 'up next wrong: ' + nx);
+    await ctx.close();
+  });
+
+  await test('the session clock survives leaving the workout and a reload; a stale clock is ignored', async () => {
+    const { ctx, page } = await fresh(() => {
+      localStorage.setItem('ic17_dayLog_FullBodyA_p1', JSON.stringify({ rowing: [{ w: '', r: '', done: true }] }));
+      localStorage.setItem('ic17_sessionClock', JSON.stringify({ FullBodyA_p1: Date.now() - 10 * 60000, FullBodyB_p1: Date.now() - 20 * 60000 }));
+    });
+    await openDay(page, 'Full Body A');
+    assert(/^1[01]:/.test(await page.locator('.session-timer').innerText()), 'clock did not resume: ' + await page.locator('.session-timer').innerText());
+    await back(page);
+    await page.reload({ waitUntil: 'networkidle' }); await page.waitForSelector('.tabs');
+    await openDay(page, 'Full Body A');
+    const clk2 = await page.locator('.session-timer').innerText();
+    assert(/^1[01]:/.test(clk2), 'clock reset after a reload: ' + clk2);
+    await back(page);
+    await openDay(page, 'Full Body B'); // a saved clock but nothing logged: start fresh
+    assert(/^0:0/.test(await page.locator('.session-timer').innerText()), 'stale clock used: ' + await page.locator('.session-timer').innerText());
+    assert(await page.locator('#finish-card .pain-dot').count() === 6, 'finish pain scale is not 0-5');
+    await ctx.close();
+  });
+
+  await test('next-morning knee check feeds the pain rule (even with an add-on logged after); Lighter day lowers targets', async () => {
+    const yday = ago(1);
+    const { ctx, page, errors } = await fresh(`
+      localStorage.setItem('ic17_history', JSON.stringify([{ day: 'Core Focus', phase: 'core', trainPhase: 1, date: '${yday}', pct: 100, pain: 0, rpe: 6, doneSets: { deadbug: 3 } }, { day: 'Full Body A', phase: 1, trainPhase: 1, date: '${yday}', pct: 90, pain: 1, rpe: 7, doneSets: { trapbar: 3, dbbench: 3 } }]));
+      localStorage.setItem('ic17_exLog', JSON.stringify({ trapbar: [{ d: '${yday}', s: ${JSON.stringify(sets3(60, [12, 12, 12]))} }], dbbench: [{ d: '${yday}', s: ${JSON.stringify(sets3(20, [12, 12, 12]))} }] }));`);
+    assert((await text(page)).includes('Knee this morning?'), 'no next-morning knee check');
+    assert((await page.locator('.knee-ask').innerText()).includes('after Full Body A'), 'asked about the add-on, not the knee session');
+    await page.locator('.knee-ask .pain-dot').nth(3).click();
+    const hk = await page.evaluate(() => JSON.parse(localStorage.getItem('ic17_history')).map(h => h.kneeNext));
+    assert(hk[0] === undefined && hk[1] === 3, 'answer not saved on the knee-loading workout: ' + JSON.stringify(hk));
+    assert((await page.locator('.knee-msg').innerText()).includes('hold their load'), 'no pain-rule feedback');
+    await openDay(page, 'Full Body A');
+    assert((await page.locator('.coach-note').innerText()).includes('Knee 3/5 the morning after'), 'workout does not explain the knee hold');
+    await row(page, 'Trapbar Deadlift').click();
+    assert((await page.locator('.coach-pill').innerText()).includes('60kg × 12'), 'knee-loading lift not held: ' + await page.locator('.coach-pill').innerText());
+    await back(page);
+    assert(!(await text(page)).includes('Knee this morning?'), 'knee check asked twice');
+    await page.locator('.readiness-row button', { hasText: 'Lighter day' }).click();
+    await openDay(page, 'Full Body A');
+    await row(page, 'Dumbbell Bench Press').click();
+    assert((await page.locator('.coach-pill').innerText()).includes('20kg × 10'), 'lighter day not applied: ' + await page.locator('.coach-pill').innerText());
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('the app learns your pace and usual days; Progress shows what the coach learned; old data seeds the coach', async () => {
+    const { ctx, page, errors } = await fresh(`
+      const h = [1, 8, 15].map(n => ({ day: 'Full Body A', phase: 1, trainPhase: 1, len: 'm45', date: new Date(Date.now() - n * 86400000).toISOString().slice(0, 10), pct: 100, duration: 52 * 60, estMin: 40, doneSets: { dbbench: 3 } }));
+      localStorage.setItem('ic17_history', JSON.stringify(h));
+      localStorage.setItem('ic17_exHistory', JSON.stringify({ dbbench: ${JSON.stringify(sets3(20, [12, 12, 12]).map(x => ({ ...x, done: true })))} }));
+      localStorage.removeItem('ic17_exLog');`);
+    const seeded = await page.evaluate(() => JSON.parse(localStorage.getItem('ic17_exLog')).dbbench);
+    assert(seeded && seeded[0].d === ago(1) && seeded[0].s.length === 3, 'old last-session data not carried into the coach: ' + JSON.stringify(seeded));
+    const card = await page.locator('.card', { has: page.locator('h3', { hasText: 'Full Body A' }) }).innerText();
+    assert(/you ~\d+m/.test(card), 'day card does not show your real pace: ' + card);
+    await tab(page, 'Progress');
+    const c = await page.locator('.coach-card').innerText();
+    assert(c.includes('Add weight (1)') && c.includes('Dumbbell Bench Press'), 'coach summary missing the lift: ' + c);
+    assert(c.includes('30% longer than planned') && /usually train: \w{3}/.test(c), 'pace / usual days missing: ' + c);
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('restoring an older backup gives the coach its history too (and undo puts it back)', async () => {
+    const { ctx, page } = await fresh(`localStorage.setItem('ic17_exLog', JSON.stringify({ latpd: [{ d: '${ago(5)}', s: [{ w: '50', r: '10' }] }] }))`);
+    const backup = JSON.stringify({ ic17_history: JSON.stringify([{ day: 'Full Body A', phase: 1, date: ago(4), pct: 100, doneSets: { dbbench: 3 } }]), ic17_exHistory: JSON.stringify({ dbbench: sets3(20, [12, 12, 12]).map(x => ({ ...x, done: true })) }) });
+    page.once('dialog', d => d.accept());
+    await page.evaluate((b) => restoreBackupText(b, () => {}), backup);
+    await page.waitForTimeout(1500); await page.waitForSelector('.tabs');
+    const ex = await page.evaluate(() => JSON.parse(localStorage.getItem('ic17_exLog')));
+    assert(ex.dbbench && ex.dbbench[0].d === ago(4) && !ex.latpd, 'coach history not built from the backup: ' + JSON.stringify(ex));
+    page.once('dialog', d => d.accept());
+    await page.evaluate(() => undoLastRestore(() => {}));
+    await page.waitForTimeout(1500); await page.waitForSelector('.tabs');
+    const back2 = await page.evaluate(() => JSON.parse(localStorage.getItem('ic17_exLog')));
+    assert(back2.latpd && !back2.dbbench, 'undo did not put the coach history back: ' + JSON.stringify(back2));
+    await ctx.close();
+  });
+
+  // ---------------- cloud backup ----------------
+  const waitFor = async (fn, msg, ms = 6000) => { const t0 = Date.now(); while (!(await fn())) { if (Date.now() - t0 > ms) throw new Error('timed out: ' + msg); await new Promise(r => setTimeout(r, 100)); } };
+  const oneWorkout = () => localStorage.setItem('ic17_history', JSON.stringify([{ day: 'Full Body A', phase: 1, trainPhase: 1, date: '2026-12-01', pct: 80 }]));
+  const cloudLogin = async (page, pw = 'right-pw') => {
+    await page.locator('input[type=email]').fill('me@example.com');
+    await page.locator('input[type=password]').fill(pw);
+    await page.locator('button', { hasText: 'Sign In' }).click();
+  };
+
+  await test('cloud: wrong password is refused; signing in backs up at once; tokens never leave the phone', async () => {
+    mockReset();
+    const { ctx, page, errors } = await fresh(oneWorkout, { cloud: true });
+    await tab(page, 'Settings');
+    await cloudLogin(page, 'wrong-pw');
+    await page.waitForSelector('text=Wrong email or password');
+    await cloudLogin(page);
+    await page.waitForSelector('text=Signed in:');
+    await waitFor(() => MOCK.rows.length === 1, 'backup after sign-in');
+    const row = MOCK.rows[0];
+    assert(row.workouts === 1 && row.latest_workout === '2026-12-01' && row.app_version === pkg.version, 'backup metadata wrong: ' + JSON.stringify({ ...row, data: undefined }));
+    assert(JSON.parse(row.data.ic17_history).length === 1, 'workout missing from the cloud backup');
+    const session = await page.evaluate(() => localStorage.getItem('ic17_cloudSession'));
+    assert(session && !Object.keys(row.data).some(k => /cloud/i.test(k)) && !JSON.stringify(row.data).includes(JSON.parse(session).refresh), 'sign-in tokens were uploaded');
+    const exported = await page.evaluate(() => backupJSON());
+    assert(!exported.includes('cloudSession') && !exported.includes(JSON.parse(session).access), 'sign-in tokens in the backup file');
+    assert(MOCK.calls.every(c => c.apikey === 'test-key'), 'a request went without the project key');
+    assert(MOCK.calls.filter(c => c.path.startsWith('/rest/')).every(c => c.auth.startsWith('Bearer at-')), 'table request without the user token');
+    assert((await page.evaluate(() => cloudBackup('daily'))).skipped === 'unchanged', 'unchanged data uploaded again');
+    await page.locator('button', { hasText: 'Back Up Now' }).click();
+    await waitFor(() => MOCK.rows.length === 2, 'Back Up Now');
+    assert(MOCK.rows[1].reason === 'manual', 'Back Up Now reason');
+    assert((await text(page)).includes('Last cloud backup'), 'status line missing');
+    page.once('dialog', d => d.accept());
+    await page.locator('button', { hasText: 'Sign Out' }).click();
+    await page.waitForSelector('button:has-text("Sign In")');
+    assert(MOCK.calls.some(c => c.path === '/auth/v1/logout' && c.query === '?scope=local'), 'sign-out was not limited to this phone');
+    assert(await page.evaluate(() => localStorage.getItem('ic17_cloudSession') === null), 'tokens kept after sign-out');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('cloud: a finished workout backs up by itself; offline it waits and sends when signal returns', async () => {
+    mockReset();
+    const { ctx, page, errors } = await fresh(oneWorkout, { cloud: true });
+    await tab(page, 'Settings');
+    await cloudLogin(page);
+    await waitFor(() => MOCK.rows.length === 1, 'backup after sign-in');
+    await tab(page, 'Workout');
+    await openDay(page, 'Core Focus');
+    await page.locator('button', { hasText: 'Save Workout' }).click();
+    await waitFor(() => MOCK.rows.length === 2, 'backup after the workout');
+    assert(MOCK.rows[1].reason === 'workout' && MOCK.rows[1].workouts === 2, 'workout backup wrong');
+    MOCK.offline = true;
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('.tabs');
+    await openDay(page, 'Core Focus');
+    await page.locator('button', { hasText: 'Save Workout' }).click();
+    await waitFor(() => page.evaluate(() => cloudState().pending === 'workout'), 'offline backup not queued');
+    assert(MOCK.rows.length === 2, 'uploaded while offline?');
+    MOCK.offline = false;
+    await page.waitForTimeout(3100);
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await waitFor(() => MOCK.rows.length === 3, 'queued backup not sent when signal returned');
+    assert(MOCK.rows[2].reason === 'workout' && MOCK.rows[2].workouts === 3, 'queued backup wrong');
+    assert(await page.evaluate(() => !cloudState().pending), 'still marked as waiting');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('cloud: an expired sign-in refreshes by itself; a revoked one asks to sign in again', async () => {
+    mockReset();
+    const { ctx, page } = await fresh(oneWorkout, { cloud: true });
+    await tab(page, 'Settings');
+    await cloudLogin(page);
+    await waitFor(() => MOCK.rows.length === 1, 'backup after sign-in');
+    MOCK.expireNext = true;
+    await page.locator('button', { hasText: 'Back Up Now' }).click();
+    await waitFor(() => MOCK.rows.length === 2, 'backup after token refresh');
+    assert(MOCK.refreshes === 1, 'token was not refreshed');
+    assert((await page.evaluate(() => cloudSession().email)) === 'me@example.com', 'email lost on refresh');
+    MOCK.tokens.clear(); MOCK.refreshTokens.clear();
+    await page.locator('button', { hasText: 'Back Up Now' }).click();
+    await page.waitForSelector('text=sign in again');
+    await page.waitForSelector('input[type=password]');
+    assert(MOCK.rows.length === 2, 'uploaded with a revoked sign-in');
+    await ctx.close();
+  });
+
+  await test('cloud: a fresh install restores from the cloud and never uploads its empty data', async () => {
+    mockReset();
+    const hist = [{ day: 'Full Body B', phase: 1, trainPhase: 1, date: '2026-12-10', pct: 90 }, { day: 'Full Body A', phase: 1, trainPhase: 1, date: '2026-12-08', pct: 85 }];
+    MOCK.rows.push({ id: 7, created_at: '2026-12-10T18:00:00Z', app_version: '20.1.0', reason: 'workout', workouts: 2, latest_workout: '2026-12-10', data_hash: 'h', data: { ic17_history: JSON.stringify(hist), ic17_bodyweight: '81.5', _meta: { app: 'IronClad Pro' } } });
+    const { ctx, page, errors } = await fresh(null, { cloud: true });
+    await page.locator('button', { hasText: 'Restore From Cloud' }).click();
+    await cloudLogin(page);
+    await page.waitForSelector('.cloud-row');
+    assert((await text(page)).includes('2 workouts'), 'backup list missing workouts');
+    await page.evaluate(() => cloudAuto('daily'));
+    await page.waitForTimeout(800);
+    assert(!MOCK.calls.some(c => c.method === 'POST' && c.path.startsWith('/rest/')), 'an empty phone was uploaded');
+    let msg = '';
+    page.once('dialog', d => { msg = d.message(); d.accept(); });
+    await page.locator('.cloud-row button', { hasText: 'Restore' }).click();
+    await page.waitForTimeout(1600);
+    await page.waitForSelector('.tabs');
+    assert(msg.includes('Backup: 2 workouts'), 'restore confirm missing comparison: ' + msg);
+    const after = await page.evaluate(() => ({ n: ld('history', []).length, bw: ld('bodyweight', 0), signedIn: !!cloudSession() }));
+    assert(after.n === 2 && after.bw === 81.5, 'restore did not bring the data back: ' + JSON.stringify(after));
+    assert(after.signedIn, 'restore signed the phone out');
+    assert(!(await text(page)).includes('Moving from another copy'), 'first-run card still shown after restore');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
   await browser.close();
   server.close();
+  mock.close();
   console.log(results.join('\n'));
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
