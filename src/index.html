@@ -3154,20 +3154,23 @@ const cloudSaveSession=(b,prev)=>{
   cloudPut(CLOUD_SESSION,s);
   return s;
 };
+// Keep a new sign-in. A different account (or the first sign-in) forgets what "already backed up" means.
+const cloudStart=(b)=>{
+  const prev=cloudSession();
+  const s=cloudSaveSession(b);
+  if(!prev||prev.uid!==s.uid){setCloudState({hash:null,at:null,pending:false,error:null,tried:0});cloudPut(GARMIN_STATE,null)}
+  else setCloudState({error:null});
+  return s;
+};
 const cloudSignIn=async(email,password)=>{
   let b;
   try{b=await cloudRaw('/auth/v1/token?grant_type=password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email.trim(),password})})}
   catch(e){
     if(e.status===429)throw cloudErr('server','Too many tries — wait a few minutes');
-    if(e.status===400||e.status===401)throw cloudErr('auth',/confirm/i.test(e.message)?'That email is not confirmed yet':'Wrong email or password');
+    if(e.status===400||e.status===401)throw cloudErr('auth',/confirm/i.test(e.message)?'That email is not confirmed yet':'Wrong email or password. Never chosen one, or forgot it? Tap Set or Reset Password.');
     throw e;
   }
-  const prev=cloudSession();
-  const s=cloudSaveSession(b);
-  // A different account (or first sign-in): forget what "already backed up" means
-  if(!prev||prev.uid!==s.uid){setCloudState({hash:null,at:null,pending:false,error:null,tried:0});cloudPut(GARMIN_STATE,null)}
-  else setCloudState({error:null});
-  return s;
+  return cloudStart(b);
 };
 // Sign-in tokens last an hour; the refresh token rotates on every use, so only one refresh runs at a time
 let cloudRefreshing=null;
@@ -3205,6 +3208,50 @@ const cloudSignOut=async()=>{
   // scope=local: only this phone signs out — the other apps on the same account stay signed in
   if(s){try{await cloudRaw('/auth/v1/logout?scope=local',{method:'POST',headers:{Authorization:'Bearer '+s.access}})}catch(e){}}
 };
+// Choosing a password. Budget Vault signs in with email links, and an account made that way gets a random password
+// nobody knows, so "Set or Reset Password" emails a link back to this site (Supabase allows links back to the same
+// site as Budget Vault). It goes through set-password.html, which makes sure the newest app answers, and opens the
+// app with a one-off sign-in in the address; PasswordSetup uses it once.
+const resetLanding=()=>location.origin+location.pathname.replace(/[^/]*$/,'')+'set-password.html';
+const cloudSendReset=async(email)=>{
+  const e=String(email||'').trim();
+  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e))throw cloudErr('auth','Type your email above first — the same one as Budget Vault');
+  try{await cloudRaw('/auth/v1/recover?redirect_to='+encodeURIComponent(resetLanding()),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:e})})}
+  catch(err){
+    if(err.status===429)throw cloudErr('server',/\d+\s*second/i.test(err.message)?err.message:'Supabase only sends a couple of emails an hour — try again a bit later',429);
+    throw err;
+  }
+  return e;
+};
+const jwtClaims=(t)=>{
+  try{const p=String(t).split('.')[1].replace(/-/g,'+').replace(/_/g,'/');
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(p+'='.repeat((4-p.length%4)%4)),c=>c.charCodeAt(0))))}
+  catch(e){return null}
+};
+const cloudSetPassword=async(access,password)=>{
+  try{await cloudRaw('/auth/v1/user',{method:'PUT',headers:{'Content-Type':'application/json',Authorization:'Bearer '+access},body:JSON.stringify({password})})}
+  catch(e){
+    if(e.status===401||e.status===403)throw cloudErr('auth','This link has run out — send yourself a new one from Settings → Cloud Backup',e.status);
+    if(e.status===422&&/different|same/i.test(e.message))return; // it already is this password: nothing to change
+    if(e.status===429)throw cloudErr('server','Too many tries — wait a few minutes',429);
+    throw e;
+  }
+};
+const cloudDropSignIn=(access)=>cloudRaw('/auth/v1/logout?scope=local',{method:'POST',headers:{Authorization:'Bearer '+access}}).catch(()=>{});
+// Opened from one of those emails: Supabase puts the one-off sign-in (or what went wrong) after the # in the
+// address. Read it once at start-up and take it out of the address straight away (history, bookmarks).
+const AUTH_RETURN=(()=>{
+  try{
+    const h=new URLSearchParams((location.hash||'').replace(/^#/,''));
+    const q=new URLSearchParams(location.search||'');
+    const get=(k)=>h.get(k)||q.get(k)||'';
+    let r=null;
+    if(get('access_token')&&get('refresh_token'))r={kind:get('type')||'signin',access:get('access_token'),refresh:get('refresh_token'),expiresIn:+get('expires_in')||3600,expiresAt:+get('expires_at')||0};
+    else if(get('error_code')||get('error_description'))r={kind:'error',code:get('error_code')||get('error'),text:get('error_description')};
+    if(r)history.replaceState(null,'',location.pathname);
+    return r;
+  }catch(e){return null}
+})();
 const sha256Hex=async(str)=>{
   try{const buf=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(str));return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join('')}
   catch(e){let h=2166136261;for(let i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619)}return 'fnv1a-'+(h>>>0).toString(16).padStart(8,'0')+'-'+str.length}
@@ -3314,8 +3361,15 @@ const CloudCard=({showToast,restoreMode})=>{
   const[pw,setPw]=useState('');
   const[busy,setBusy]=useState('');
   const[err,setErr]=useState('');
+  const[sent,setSent]=useState('');
   const[list,setList]=useState(null);
   useEffect(()=>{const f=()=>{setSess(cloudSession());setSt(cloudState())};window.addEventListener('ic-cloud',f);return()=>window.removeEventListener('ic-cloud',f)},[]);
+  const sendReset=async()=>{
+    setBusy('reset');setErr('');setSent('');
+    try{setSent(await cloudSendReset(email))}
+    catch(e){setErr(cloudErrText(e))}
+    setBusy('');
+  };
   const loadList=async()=>{
     setBusy('list');setErr('');
     try{const rows=await cloudList();setList(Array.isArray(rows)?rows:[])}
@@ -3352,12 +3406,15 @@ const CloudCard=({showToast,restoreMode})=>{
   if(!sess)return (
     <div>
       <div style={{fontSize:12,color:'var(--t2)',lineHeight:1.5,marginBottom:10}}>
-        {restoreMode?'Sign in to see the backups saved from your old phone or copy.':'Back up automatically after every workout. Sign in with the same email and password as BudgetVault — only your account can see these backups.'}
+        {restoreMode?'Sign in to see the backups saved from your old phone or copy.':'Back up automatically after every workout. It\'s the same account as Budget Vault, and only you can see the backups.'}
+        {' '}First time? Budget Vault signs in with email links, so choose a password here: type your email and tap <b>Set or Reset Password</b>. It isn't your Budget Vault master password.
       </div>
       <input className="inp" style={{width:'100%',textAlign:'left',marginBottom:8}} type="email" autoComplete="username" autoCapitalize="none" placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)} />
       <input className="inp" style={{width:'100%',textAlign:'left',marginBottom:8}} type="password" autoComplete="current-password" placeholder="Password" value={pw} onChange={e=>setPw(e.target.value)}
         onKeyDown={e=>{if(e.key==='Enter'&&email.trim()&&pw&&!busy)signIn()}} />
       <button className="btn btn-g" style={btn} disabled={!email.trim()||!pw||!!busy} onClick={signIn}>{busy==='signin'?'Signing in…':'Sign In'}</button>
+      <button className="btn btn-s" style={Object.assign({},btn,{fontSize:13})} disabled={!!busy} onClick={sendReset}>{busy==='reset'?'Sending…':'Set or Reset Password'}</button>
+      {sent&&<div className="cloud-sent" style={{fontSize:12,lineHeight:1.5,marginBottom:8}}>Email sent to <b>{sent}</b>. On this phone, open it and tap <b>Reset Password</b> within 15 minutes. IronClad opens in your browser so you can choose the password; then come back here and sign in with it. Nothing after a few minutes? Check spam, and that it's the email you use for Budget Vault.</div>}
       {(err||st.error)&&<div className="cloud-err" style={{fontSize:12,color:'var(--org)',lineHeight:1.5}}>{err||st.error}</div>}
     </div>
   );
@@ -3691,10 +3748,84 @@ const SettingsTab=({showToast})=>{
 };
 
 // === MAIN APP ===
+// The page a "Set or Reset Password" email opens: choose the password for the cloud account (or, for a stale
+// link, say what happened)
+const PasswordSetup=({ret,onDone,showToast})=>{
+  const[who]=useState(()=>ret.kind==='error'?{}:(jwtClaims(ret.access)||{}));
+  const[pw,setPw]=useState('');
+  const[pw2,setPw2]=useState('');
+  const[busy,setBusy]=useState(false);
+  const[err,setErr]=useState('');
+  const[saved,setSaved]=useState(false);
+  const page={padding:'max(48px,var(--safe-t)) 20px 24px',color:'var(--t1)',maxWidth:500,margin:'0 auto'};
+  const head={fontSize:22,fontWeight:700,marginBottom:8};
+  const say={fontSize:14,color:'var(--t2)',lineHeight:1.5,marginBottom:16};
+  const inp={width:'100%',textAlign:'left',marginBottom:8};
+  const btn={width:'100%',marginBottom:8};
+  if(ret.kind==='error')return (
+    <div className="pw-setup" style={page}>
+      <div style={head}>That link didn't work</div>
+      <div style={say}>
+        {/expired|invalid|not.?found/i.test(ret.code+' '+ret.text)?'It has run out or was already used. Each link works once, for about 15 minutes, and only the newest email\'s link works.':(ret.text||ret.code)}
+        {' '}Send yourself a new one from Settings → Cloud Backup.
+      </div>
+      <button className="btn btn-g" style={btn} onClick={()=>onDone('settings')}>Open Settings</button>
+      <button className="btn btn-s" style={btn} onClick={()=>onDone()}>Close</button>
+    </div>
+  );
+  const save=async()=>{
+    setErr('');
+    if(pw.length<8)return setErr('Use at least 8 characters');
+    if(pw!==pw2)return setErr("The two passwords don't match");
+    setBusy(true);
+    try{
+      await cloudSetPassword(ret.access,pw);
+      // A new password signs every other sign-in out, this copy's included, so a copy that was signed in keeps this
+      // one. Any other copy lets it go: usually it's the browser the email opened, not the Home Screen app, and it
+      // may hold old workouts that must not start backing up. Signing in there is a choice made with the password.
+      if(cloudSession()){
+        cloudStart({access_token:ret.access,refresh_token:ret.refresh,expires_at:ret.expiresAt||undefined,expires_in:ret.expiresIn,user:{id:who.sub,email:who.email}});
+        showToast('Password saved — signed in');
+        cloudBackup('manual',false).catch(()=>{});
+        garminSync(true).catch(()=>{});
+        onDone('settings');
+        return;
+      }
+      cloudDropSignIn(ret.access);
+      setSaved(true);
+    }catch(e){setErr(cloudErrText(e))}
+    setBusy(false);
+  };
+  const cancel=()=>{cloudDropSignIn(ret.access);onDone()};
+  if(saved)return (
+    <div className="pw-setup" style={page}>
+      <div style={head}>Password saved ✓</div>
+      <div style={say}>Now open IronClad from your Home Screen, go to <b>Settings → Cloud Backup</b>, and sign in with <b>{who.email||'your email'}</b> and the new password.</div>
+      <button className="btn btn-g" style={btn} onClick={()=>onDone()}>Done</button>
+    </div>
+  );
+  return (
+    <div className="pw-setup" style={page}>
+      <div style={head}>Choose a password</div>
+      <div style={say}>For the cloud account IronClad shares with Budget Vault. Use at least 8 characters; longer is better.</div>
+      <input className="inp" style={Object.assign({},inp,{opacity:.7})} type="email" autoComplete="username" aria-label="Email" value={who.email||''} readOnly />
+      <input className="inp" style={inp} type="password" autoComplete="new-password" placeholder="New password" value={pw} onChange={e=>setPw(e.target.value)} />
+      <input className="inp" style={inp} type="password" autoComplete="new-password" placeholder="Type it again" value={pw2} onChange={e=>setPw2(e.target.value)}
+        onKeyDown={e=>{if(e.key==='Enter'&&pw&&pw2&&!busy)save()}} />
+      <button className="btn btn-g" style={btn} disabled={!pw||!pw2||busy} onClick={save}>{busy?'Saving…':'Save Password'}</button>
+      {err&&<div className="pw-err" style={{fontSize:13,color:'var(--org)',lineHeight:1.5,marginBottom:8}}>{err}</div>}
+      <div style={{fontSize:12,color:'var(--t3)',lineHeight:1.5,margin:'8px 0 14px'}}>Your Budget Vault master password doesn't change. Budget Vault may ask you to sign in again with an email link, because Supabase signs other devices out when a password changes.</div>
+      <button className="btn btn-s" style={btn} disabled={busy} onClick={cancel}>Cancel</button>
+    </div>
+  );
+};
+
 const App=()=>{
   const[tab,setTab]=useState('workout');
   const[dayView,setDayView]=useState(null);
   const[toast,setToast]=useState(null);
+  // Opened from a "Set or Reset Password" email: that page comes first
+  const[authRet,setAuthRet]=useState(()=>AUTH_RETURN);
 
   const showToast=(msg)=>{setToast(msg)};
   useEffect(()=>{if(!toast)return;const t=setTimeout(()=>setToast(null),2200);return()=>clearTimeout(t)},[toast]);
@@ -3713,6 +3844,12 @@ const App=()=>{
     return()=>{clearTimeout(t);document.removeEventListener('visibilitychange',front);window.removeEventListener('online',online)};
   },[]);
 
+  if(authRet)return (
+    <>
+      <PasswordSetup ret={authRet} showToast={showToast} onDone={(goTab)=>{setAuthRet(null);if(goTab)setTab(goTab)}} />
+      {toast && <Toast msg={toast} />}
+    </>
+  );
   if(dayView)return <DayView day={dayView.day} phase={dayView.phase} onBack={()=>setDayView(null)} />;
 
   const tabs=[

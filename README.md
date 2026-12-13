@@ -13,7 +13,9 @@ A Home Screen app keeps its **own** storage, separate from Safari and from any o
 4. **Only then** delete the old icon. Removing an icon permanently deletes its data.
 
 ## Cloud backup
-**Settings → Cloud Backup**: sign in with the same email and password as BudgetVault (both apps use the one Supabase project). After that the app backs up by itself after every workout and at least twice a day when your data changed, and if you have no signal it waits and sends when you do. On a new phone, tap **Restore From Cloud** on the welcome card.
+**Settings → Cloud Backup**: sign in with the same email as BudgetVault (both apps use the one Supabase project and account). After that the app backs up by itself after every workout and at least twice a day when your data changed, and if you have no signal it waits and sends when you do. On a new phone, tap **Restore From Cloud** on the welcome card.
+
+**First time: choose a password.** BudgetVault signs in with email links, so the shared account has no password you know (and your BudgetVault master password is something else). Type your email and tap **Set or Reset Password**. Supabase emails a link that opens IronClad in your browser, where you choose the password; then sign in with it in the app. The link works once, for about 15 minutes, and Supabase's free email sends only a couple of emails an hour. Changing the password signs your other devices out, so BudgetVault asks for a fresh email link once.
 
 - Data lives in `public.ironclad_backups`, one immutable snapshot per backup, readable only by your own account (row-level security). The server keeps the newest 30, one a week for six months, and always your most complete one. It allows at most 12 uploads an hour.
 - Sign-in tokens stay on the phone: they are never exported, uploaded or restored.
@@ -56,7 +58,8 @@ npm run assets         # re-render icons/ and splash/ from icons/icon.svg
 | `build.js` | Pre-compiles the JSX, stamps the version, writes `index.html` + `sw.js` |
 | `vendor/` | React 18 production builds (served locally so the app works offline) |
 | `manifest.webmanifest`, `icons/`, `splash/` | Home-screen install metadata, icon and launch screens |
+| `set-password.html` | Where the "Set or Reset Password" email lands: brings in the newest app, then opens it with the email's one-off sign-in |
 | `supabase/functions/ironclad-garmin/` | Edge Function: Garmin wellness from intervals.icu (key kept server-side) |
-| `tests/e2e.js` | End-to-end tests (install assets, offline, full-body coverage, sessions, backups, coach, cloud backup and Garmin against a mock Supabase) |
+| `tests/e2e.js` | End-to-end tests (install assets, offline, full-body coverage, sessions, backups, coach, cloud backup and password setup, and Garmin against a mock Supabase) |
 | `tests/garmin-function.js` | Unit tests for the Edge Function against a fake intervals.icu, Auth and PostgREST |
 | `tools/` | Asset renderer and the iPhone screen-size list |

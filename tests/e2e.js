@@ -26,7 +26,16 @@ const server = http.createServer((req, res) => {
 // cross-origin with CORS exactly like the real project. MOCK.offline drops every connection.
 const MOCK = {};
 const mockReset = () => Object.assign(MOCK, { rows: [], nextId: 1, offline: false, expireNext: false, refreshes: 0, calls: [], tokens: new Set(), refreshTokens: new Set(),
+  pairs: new Map(), password: 'right-pw', recovers: [], emailLimit: false,
   garmin: { linked: false, key: null, revoked: false }, garminCalls: [], garminBodies: [] });
+// What Supabase's "Reset Password" email link hands the app: a one-off sign-in after the # in the address
+const recoveryLink = (base) => {
+  const claims = { sub: 'user-1', email: 'me@example.com', role: 'authenticated' };
+  const at = ['{"alg":"HS256","typ":"JWT"}', JSON.stringify(claims)].map(s => Buffer.from(s).toString('base64url')).join('.') + '.sig' + Math.random().toString(36).slice(2);
+  const rt = 'rt-rec-' + Math.random().toString(36).slice(2);
+  MOCK.tokens.add(at); MOCK.refreshTokens.add(rt); MOCK.pairs.set(at, rt);
+  return { at, rt, url: base + '#access_token=' + at + '&expires_at=' + (Math.floor(Date.now() / 1000) + 3600) + '&expires_in=3600&refresh_token=' + rt + '&token_type=bearer&type=recovery' };
+};
 // Garmin nights as the ironclad-garmin function returns them: 20 normal nights, then a rough last night
 const lday = (t) => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
 const garminDays = () => {
@@ -36,7 +45,7 @@ const garminDays = () => {
   return out;
 };
 mockReset();
-const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'apikey, authorization, content-type, prefer', 'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS' };
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'apikey, authorization, content-type, prefer', 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS' };
 const mock = http.createServer((req, res) => {
   if (MOCK.offline) { req.socket.destroy(); return; }
   const send = (code, obj) => { res.writeHead(code, Object.assign({ 'Content-Type': 'application/json' }, CORS)); res.end(obj === undefined ? '' : JSON.stringify(obj)); };
@@ -48,10 +57,27 @@ const mock = http.createServer((req, res) => {
     MOCK.calls.push({ method: req.method, path: u.pathname, query: u.search, apikey: req.headers.apikey, auth: req.headers.authorization || '' });
     if (req.headers.apikey !== 'test-key') return send(401, { message: 'No API key found in request' });
     const body = raw ? JSON.parse(raw) : null;
-    const issue = () => { const at = 'at-' + Math.random(), rt = 'rt-' + Math.random(); MOCK.tokens.add(at); MOCK.refreshTokens.add(rt); return { access_token: at, refresh_token: rt, token_type: 'bearer', expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, user: { id: 'user-1', email: 'me@example.com' } }; };
+    const issue = () => { const at = 'at-' + Math.random(), rt = 'rt-' + Math.random(); MOCK.tokens.add(at); MOCK.refreshTokens.add(rt); MOCK.pairs.set(at, rt); return { access_token: at, refresh_token: rt, token_type: 'bearer', expires_in: 3600, expires_at: Math.floor(Date.now() / 1000) + 3600, user: { id: 'user-1', email: 'me@example.com' } }; };
     if (u.pathname === '/auth/v1/token' && u.searchParams.get('grant_type') === 'password') {
-      if (body.email === 'me@example.com' && body.password === 'right-pw') return send(200, issue());
+      if (body.email === 'me@example.com' && body.password === MOCK.password) return send(200, issue());
       return send(400, { code: 400, error_code: 'invalid_credentials', msg: 'Invalid login credentials' });
+    }
+    if (u.pathname === '/auth/v1/recover' && req.method === 'POST') {
+      if (MOCK.emailLimit) return send(429, { code: 429, error_code: 'over_email_send_rate_limit', msg: 'email rate limit exceeded' });
+      MOCK.recovers.push({ email: body && body.email, redirect: u.searchParams.get('redirect_to') });
+      return send(200, {});
+    }
+    if (u.pathname === '/auth/v1/user' && req.method === 'PUT') {
+      const tok = (req.headers.authorization || '').replace(/^Bearer /, '');
+      if (!MOCK.tokens.has(tok)) return send(401, { code: 401, error_code: 'bad_jwt', msg: 'invalid JWT: unable to parse or verify signature, token has invalid claims: token is expired' });
+      const pw = (body && body.password) || '';
+      if (pw.length < 6) return send(422, { code: 422, error_code: 'weak_password', msg: 'Password should be at least 6 characters.' });
+      if (pw === MOCK.password) return send(422, { code: 422, error_code: 'same_password', msg: 'New password should be different from the old password.' });
+      MOCK.password = pw;
+      // Like Supabase: a new password signs every other sign-in out
+      const keep = MOCK.pairs.get(tok);
+      MOCK.refreshTokens = new Set(keep && MOCK.refreshTokens.has(keep) ? [keep] : []);
+      return send(200, { id: 'user-1', email: 'me@example.com' });
     }
     if (u.pathname === '/auth/v1/token' && u.searchParams.get('grant_type') === 'refresh_token') {
       if (!MOCK.refreshTokens.has(body.refresh_token)) return send(400, { code: 400, error_code: 'refresh_token_not_found', msg: 'Invalid Refresh Token: Refresh Token Not Found' });
@@ -776,6 +802,22 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     await page.locator('input[type=password]').fill(pw);
     await page.locator('button', { hasText: 'Sign In' }).click();
   };
+  // An emailed link opened in a browser that has never run the app (on an iPhone: Safari, not the Home Screen app)
+  const openLink = async (url, seed) => {
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+    await ctx.addInitScript(`window.__IC_CLOUD__ = { url: ${JSON.stringify(CLOUD_BASE)}, key: 'test-key' };`);
+    if (seed) await ctx.addInitScript(seed);
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(url, { waitUntil: 'networkidle' });
+    return { ctx, page, errors };
+  };
+  const choosePassword = async (page, a, b) => {
+    await page.locator('input[placeholder="New password"]').fill(a);
+    await page.locator('input[placeholder="Type it again"]').fill(b);
+    await page.locator('button', { hasText: 'Save Password' }).click();
+  };
 
   await test('cloud: wrong password is refused; signing in backs up at once; tokens never leave the phone', async () => {
     mockReset();
@@ -878,6 +920,139 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     assert(after.n === 2 && after.bw === 81.5, 'restore did not bring the data back: ' + JSON.stringify(after));
     assert(after.signedIn, 'restore signed the phone out');
     assert(!(await text(page)).includes('Moving from another copy'), 'first-run card still shown after restore');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('cloud: an account made by Budget Vault\'s email links chooses a password by email; the link opens in the browser, then the app signs in with it', async () => {
+    mockReset(); MOCK.password = 'random-nobody-knows';
+    const { ctx, page, errors } = await fresh(oneWorkout, { cloud: true });
+    await tab(page, 'Settings');
+    await cloudLogin(page, 'budget-vault-master-pw');
+    await page.waitForSelector('text=Never chosen one, or forgot it?');
+    await page.locator('input[type=email]').fill('');
+    await page.locator('button', { hasText: 'Set or Reset Password' }).click();
+    await page.waitForSelector('text=Type your email above first');
+    assert(!MOCK.calls.some(c => c.path === '/auth/v1/recover'), 'reset sent without an email');
+    await page.locator('input[type=email]').fill(' me@example.com ');
+    await page.locator('button', { hasText: 'Set or Reset Password' }).click();
+    await page.waitForSelector('.cloud-sent');
+    assert(MOCK.recovers.length === 1 && MOCK.recovers[0].email === 'me@example.com', 'reset request wrong: ' + JSON.stringify(MOCK.recovers));
+    assert(MOCK.recovers[0].redirect === BASE + 'set-password.html', 'the emailed link would not come back to the app: ' + MOCK.recovers[0].redirect);
+    MOCK.emailLimit = true;
+    await page.locator('button', { hasText: 'Set or Reset Password' }).click();
+    await page.waitForSelector('text=couple of emails an hour');
+    MOCK.emailLimit = false;
+
+    // The email's link opens in the browser, not the Home Screen app: a copy holding one old workout
+    const link = recoveryLink(BASE + 'set-password.html');
+    const other = await openLink(link.url, oneWorkout);
+    const p2 = other.page;
+    await p2.waitForSelector('.pw-setup');
+    assert(await p2.evaluate(() => location.href) === BASE, 'the one-off sign-in was left in the address: ' + await p2.evaluate(() => location.href));
+    assert((await text(p2)).includes('Choose a password'), 'no password page');
+    assert((await p2.locator('input[autocomplete=username]').inputValue()) === 'me@example.com', 'account email not shown for the password manager');
+    await choosePassword(p2, 'short', 'short');
+    await p2.waitForSelector('text=at least 8 characters');
+    await choosePassword(p2, 'long-enough-1', 'long-enough-2');
+    await p2.waitForSelector("text=don't match");
+    assert(!MOCK.calls.some(c => c.path === '/auth/v1/user'), 'password sent before it was checked');
+    await choosePassword(p2, 'new-strong-pw', 'new-strong-pw');
+    await p2.waitForSelector('text=Password saved');
+    assert(MOCK.password === 'new-strong-pw', 'password not changed');
+    const put = MOCK.calls.find(c => c.method === 'PUT' && c.path === '/auth/v1/user');
+    assert(put && put.auth === 'Bearer ' + link.at, 'password change did not use the link\'s sign-in');
+    await waitFor(() => MOCK.calls.some(c => c.path === '/auth/v1/logout' && c.query === '?scope=local' && c.auth === 'Bearer ' + link.at), 'the browser copy kept the one-off sign-in');
+    assert(await p2.evaluate(() => localStorage.getItem('ic17_cloudSession') === null), 'the browser copy stayed signed in');
+    assert((await text(p2)).includes('Home Screen'), 'no pointer back to the Home Screen app');
+    await p2.locator('button', { hasText: 'Done' }).click();
+    await p2.waitForSelector('.tabs');
+    await p2.waitForTimeout(2000); // the app's background backup check runs 1.5 s after opening
+    assert(!MOCK.calls.some(c => c.method === 'POST' && c.path.startsWith('/rest/')), 'the browser copy uploaded its old workouts');
+    assert((await p2.evaluate(() => ld('history', []).length)) === 1, 'the browser copy lost its workout');
+    assert(other.errors.length === 0, 'page errors (browser copy): ' + other.errors.join('; '));
+    await other.ctx.close();
+
+    // Back in the Home Screen app: the new password works and the backup starts
+    await cloudLogin(page, 'new-strong-pw');
+    await page.waitForSelector('text=Signed in:');
+    await waitFor(() => MOCK.rows.length === 1, 'backup after sign-in');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('cloud: a stale reset link explains itself; a link opened where the app is signed in keeps it signed in after the password change', async () => {
+    mockReset();
+    const stale = await openLink(BASE + 'set-password.html#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired&sb=');
+    await stale.page.waitForSelector('.pw-setup');
+    const said = await text(stale.page);
+    assert(said.includes("That link didn't work") && said.includes('only the newest email'), 'stale link not explained: ' + said.slice(0, 200));
+    assert(await stale.page.evaluate(() => location.hash === ''), 'the error was left in the address');
+    await stale.page.locator('button', { hasText: 'Open Settings' }).click();
+    await stale.page.waitForSelector('button:has-text("Set or Reset Password")');
+    assert(stale.errors.length === 0, 'page errors (stale link): ' + stale.errors.join('; '));
+    await stale.ctx.close();
+
+    const { ctx, page, errors } = await fresh(oneWorkout, { cloud: true });
+    await tab(page, 'Settings');
+    await cloudLogin(page);
+    await waitFor(() => MOCK.rows.length === 1, 'backup after sign-in');
+    const oldRefresh = await page.evaluate(() => cloudSession().refresh);
+    // A link that has run out by the time the password is saved
+    const dead = recoveryLink(BASE + 'set-password.html');
+    MOCK.tokens.delete(dead.at);
+    await page.goto('about:blank');
+    await page.goto(dead.url, { waitUntil: 'networkidle' });
+    await page.waitForSelector('.pw-setup');
+    await choosePassword(page, 'another-strong-pw', 'another-strong-pw');
+    await page.waitForSelector('text=This link has run out');
+    assert(MOCK.password === 'right-pw', 'password changed with a dead link');
+    await page.locator('button', { hasText: 'Cancel' }).click();
+    await page.waitForSelector('.tabs');
+    assert(await page.evaluate(() => cloudSession().refresh), 'cancelling signed the app out');
+    // A good link, opened in the same browser as the signed-in app (its service worker is installed by now)
+    const link = recoveryLink(BASE + 'set-password.html');
+    await page.goto('about:blank');
+    await page.goto(link.url, { waitUntil: 'networkidle' });
+    await page.waitForSelector('.pw-setup');
+    await choosePassword(page, 'another-strong-pw', 'another-strong-pw');
+    await page.waitForSelector('text=Signed in:');
+    assert(MOCK.password === 'another-strong-pw', 'password not changed');
+    assert(!MOCK.refreshTokens.has(oldRefresh), 'the mock did not sign the old session out');
+    assert((await page.evaluate(() => cloudSession().refresh)) === link.rt, 'the app kept the sign-in the password change ended');
+    assert(!MOCK.calls.some(c => c.path === '/auth/v1/logout' && c.auth === 'Bearer ' + link.at), 'the kept sign-in was revoked');
+    MOCK.expireNext = true;
+    await page.locator('button', { hasText: 'Back Up Now' }).click();
+    await waitFor(() => MOCK.rows.length === 2, 'backup after the password change');
+    assert(MOCK.refreshes === 1, 'token was not refreshed');
+    assert(!(await text(page)).includes('sign in again'), 'asked to sign in again');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('cloud: the emailed link brings in the newest app first, even when the browser still keeps an old copy', async () => {
+    mockReset();
+    const { ctx, page, errors } = await fresh(null, { cloud: true });
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    // The copy this browser keeps becomes an old app that knows nothing about password links
+    await page.evaluate(async () => {
+      const name = (await caches.keys()).find(n => n.startsWith('ironclad-'));
+      await (await caches.open(name)).put('./index.html', new Response('<!doctype html><title>old</title><body>OLD APP</body>', { headers: { 'Content-Type': 'text/html' } }));
+    });
+    await page.goto('about:blank');
+    await page.goto(BASE, { waitUntil: 'networkidle' });
+    assert((await text(page)).includes('OLD APP'), 'test setup: the browser is not serving the old copy');
+    // A new version is out when the password email arrives
+    const sw = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
+    NET.override['/sw.js'] = sw.replace(/const CACHE = '([^']+)'/, "const CACHE = '$1-next'");
+    try {
+      const link = recoveryLink(BASE + 'set-password.html');
+      await page.goto('about:blank');
+      await page.goto(link.url, { waitUntil: 'networkidle' });
+      await page.waitForSelector('.pw-setup', { timeout: 15000 });
+      assert((await page.evaluate(() => location.href)) === BASE, 'the sign-in was left in the address');
+      assert((await text(page)).includes('Choose a password'), 'no password page');
+    } finally { delete NET.override['/sw.js']; }
     assert(errors.length === 0, 'page errors: ' + errors.join('; '));
     await ctx.close();
   });
