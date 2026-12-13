@@ -228,8 +228,36 @@ const linSlope=(pts)=>{
   const sxx=pts.reduce((a,p)=>a+p.x*p.x,0),sxy=pts.reduce((a,p)=>a+p.x*p.y,0);
   const d=n*sxx-sx*sx;return d===0?0:(n*sxy-sx*sy)/d;
 };
-// Daily readiness / auto-regulation from recent check-ins, RPE, rest, ACWR
-const computeReadiness=(history,acwr)=>{
+// The phone's own calendar date (Garmin dates are local); today() is the UTC date the rest of the app uses
+const localDay=(t=Date.now())=>{const d=new Date(t);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const fmtSleep=(h)=>{const m=Math.round(Number(h)*60);return Math.floor(m/60)+'h'+String(m%60).padStart(2,'0')};
+// Garmin (through intervals.icu): last night against your own normal over the four weeks before it.
+// Falls back to yesterday's record (shown, but not scored) when today's hasn't synced yet.
+const garminNight=(w)=>{
+  const days=(Array.isArray(w)?w:[]).filter(x=>x&&typeof x.d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x.d));
+  if(!days.length)return null;
+  const t=localDay(),y=localDay(Date.now()-86400000);
+  const cur=days.find(x=>x.d===t)||days.find(x=>x.d===y);
+  if(!cur)return null;
+  const from=localDay(new Date(cur.d+'T12:00:00').getTime()-28*86400000);
+  const prior=days.filter(x=>x.d<cur.d&&x.d>=from);
+  const avg=(k)=>{const v=prior.map(x=>Number(x[k])).filter(n=>isFinite(n)&&n>0);return v.length>=4?v.reduce((a,b)=>a+b,0)/v.length:null};
+  const n=(v)=>v!=null&&v!==''&&isFinite(Number(v))?Number(v):null;
+  const hrv=n(cur.hrv),rhr=n(cur.rhr),sleep=n(cur.sleep),bh=avg('hrv'),br=avg('rhr');
+  if(hrv==null&&rhr==null&&sleep==null)return null;
+  return {d:cur.d,fresh:cur.d===t,sleep,hrv,rhr,hrvPct:hrv!=null&&bh?Math.round((hrv/bh-1)*100):null,rhrUp:rhr!=null&&br?Math.round(rhr-br):null};
+};
+const garminLine=(g)=>{
+  if(!g)return '';
+  const signed=(v)=>(v>0?'+':v<0?'−':'')+Math.abs(v);
+  const parts=[];
+  if(g.sleep!=null)parts.push('Sleep '+fmtSleep(g.sleep));
+  if(g.hrv!=null)parts.push('HRV '+Math.round(g.hrv)+(g.hrvPct!=null&&Math.abs(g.hrvPct)>=5?' ('+signed(g.hrvPct)+'%)':''));
+  if(g.rhr!=null)parts.push('RHR '+Math.round(g.rhr)+(g.rhrUp!=null&&Math.abs(g.rhrUp)>=3?' ('+signed(g.rhrUp)+')':''));
+  return (g.fresh?'Garmin: ':'Garmin, yesterday: ')+parts.join(' · ');
+};
+// Daily readiness / auto-regulation from recent check-ins, RPE, rest, ACWR, and Garmin sleep / HRV / resting HR
+const computeReadiness=(history,acwr,wellness=ld('wellness',[]))=>{
   if(!history.length)return null;
   const last=history[0];
   const daysSince=Math.round((new Date()-new Date(last.date))/86400000);
@@ -257,13 +285,23 @@ const computeReadiness=(history,acwr)=>{
   const a=parseFloat(acwr)||0;
   if(a>1.5){score-=15;f.push({t:`Training-load spike (ACWR ${a})`,d:-15});}
   else if(a>1.3){score-=8;f.push({t:`Load climbing (ACWR ${a})`,d:-8});}
+  // Last night (Garmin): short sleep, HRV well under your normal, resting HR well over it. At most -30 together.
+  const g=garminNight(wellness);
+  if(g&&g.fresh){
+    let room=30;const hit=(pen,t)=>{const p=Math.min(pen,room);if(p>0){room-=p;score-=p;f.push({t,d:-p})}};
+    if(g.sleep!=null){if(g.sleep<5)hit(15,'Short sleep ('+fmtSleep(g.sleep)+')');else if(g.sleep<6)hit(10,'Short sleep ('+fmtSleep(g.sleep)+')');else if(g.sleep<6.5)hit(5,'Sleep '+fmtSleep(g.sleep))}
+    const hv='HRV '+Math.round(g.hrv)+' ('+String(g.hrvPct).replace('-','−')+'% vs your normal)';
+    if(g.hrvPct!=null){if(g.hrvPct<=-20)hit(12,hv);else if(g.hrvPct<=-10)hit(6,hv)}
+    const rv='Resting HR '+Math.round(g.rhr)+' (+'+g.rhrUp+' vs your normal)';
+    if(g.rhrUp!=null){if(g.rhrUp>=7)hit(10,rv);else if(g.rhrUp>=4)hit(5,rv)}
+  }
   score=Math.max(0,Math.min(100,Math.round(score)));
   let label,color;
   if(score>=80){label='Go heavy — push your progression targets';color='var(--grn)';}
   else if(score>=60){label='Train as planned';color='var(--grn)';}
   else if(score>=40){label='Lighten load ~10–20%, focus on technique';color='var(--org)';}
   else{label='Active recovery / mobility only — protect the knee';color='var(--red)';}
-  return{score,label,color,factors:f,daysSince};
+  return{score,label,color,factors:f,daysSince,garmin:g};
 };
 
 // Training load ratio: this week's volume vs the 4-week weekly average
@@ -1909,6 +1947,7 @@ const TodayCard=({days,weekDone,phase,onOpenDay})=>{
           <div style={{flex:1,minWidth:0}}>
             <div style={{fontSize:11,color:'var(--t2)'}}>Readiness</div>
             <div style={{fontSize:12,fontWeight:600,color:readiness.color,lineHeight:1.3}}>{readiness.label}</div>
+            {readiness.garmin&&<div className="garmin-line" style={{fontSize:11,color:'var(--t2)',marginTop:2,lineHeight:1.3}}>{garminLine(readiness.garmin)}</div>}
           </div>
           <button className={'btn '+(lighter?'btn-g':'btn-s')} style={{padding:'5px 9px',fontSize:11,flexShrink:0}}
             onClick={()=>{const v=!lighter;setLighter(v);sv('lighterDay',v?today():'')}}>{lighter?'Lighter day ✓':'Lighter day'}</button>
@@ -2959,7 +2998,8 @@ const PRE_RESTORE='ic17__preRestore';
 // Device-only keys: never exported, never restored
 const CLOUD_SESSION='ic17_cloudSession'; // cloud sign-in tokens
 const CLOUD_STATE='ic17_cloudState';     // cloud backup status
-const BACKUP_SKIP=['ic17_appVersion','ic17_updatedFrom','ic17_persisted','ic17_lastBackup','ic17_firstRunDismissed',PRE_RESTORE,CLOUD_SESSION,CLOUD_STATE,'ic17_sessionClock'];
+const GARMIN_STATE='ic17_garminState';   // Garmin link status (the intervals.icu key itself never comes to the phone)
+const BACKUP_SKIP=['ic17_appVersion','ic17_updatedFrom','ic17_persisted','ic17_lastBackup','ic17_firstRunDismissed',PRE_RESTORE,CLOUD_SESSION,CLOUD_STATE,GARMIN_STATE,'ic17_sessionClock'];
 const historySummary=(json)=>{
   try{const h=JSON.parse(json||'[]');if(!Array.isArray(h))return{n:0,latest:null};
     return{n:h.length,latest:h.map(x=>x&&x.date).filter(Boolean).sort().pop()||null}}
@@ -2976,7 +3016,7 @@ const backupJSON=()=>JSON.stringify(backupData(),null,1);
 const markBackedUp=()=>{try{sv('lastBackup',today())}catch(e){}};
 // Shapes the app relies on — a wrong shape here would crash a screen, so the whole restore is refused
 const BACKUP_SHAPES={
-  list:['history','weightLog','runLog','customExercises','dorsiflex'],
+  list:['history','weightLog','runLog','customExercises','dorsiflex','wellness'],
   record:['prs','e1rmLog','exHistory','exLog','proteinLog','weekDone','swaps'],
   number:['bodyweight','weightGoal','restTime','weeklyGoal'],
 };
@@ -3085,11 +3125,12 @@ const cloudSession=()=>{const s=cloudGet(CLOUD_SESSION);return s&&s.access&&s.re
 const cloudState=()=>cloudGet(CLOUD_STATE)||{};
 const setCloudState=(patch)=>{const s=Object.assign(cloudState(),patch);cloudPut(CLOUD_STATE,s);try{window.dispatchEvent(new Event('ic-cloud'))}catch(e){}return s};
 const cloudErr=(kind,msg,status)=>{const e=new Error(msg);e.kind=kind;e.status=status||0;return e};
-// One request to Supabase. Never hangs longer than 25s (60s for sign-in), so one bar of gym signal can't freeze anything.
+// One request to Supabase. Never hangs longer than 25s (60s for sign-in and Edge Functions), so one bar of gym signal can't freeze anything.
 const cloudRaw=async(path,opts={})=>{
   const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
-  // Sign-in calls get longer: a reply lost to the timeout can cost the rotated refresh token
-  const timer=ctrl?setTimeout(()=>ctrl.abort(),/^\/auth\//.test(path)?60000:25000):null;
+  // Sign-in calls get longer (a reply lost to the timeout can cost the rotated refresh token), and so do
+  // Edge Functions (Garmin: a sign-in check plus a trip to intervals.icu)
+  const timer=ctrl?setTimeout(()=>ctrl.abort(),/^\/(auth|functions)\//.test(path)?60000:25000):null;
   let res,txt;
   try{
     res=await fetch(CLOUD.url+path,Object.assign({},opts,{signal:ctrl?ctrl.signal:undefined,headers:Object.assign({apikey:CLOUD.key},opts.headers||{})}));
@@ -3124,7 +3165,7 @@ const cloudSignIn=async(email,password)=>{
   const prev=cloudSession();
   const s=cloudSaveSession(b);
   // A different account (or first sign-in): forget what "already backed up" means
-  if(!prev||prev.uid!==s.uid)setCloudState({hash:null,at:null,pending:false,error:null,tried:0});
+  if(!prev||prev.uid!==s.uid){setCloudState({hash:null,at:null,pending:false,error:null,tried:0});cloudPut(GARMIN_STATE,null)}
   else setCloudState({error:null});
   return s;
 };
@@ -3159,7 +3200,7 @@ const cloudApi=async(path,opts={})=>{
 };
 const cloudSignOut=async()=>{
   const s=cloudSession();
-  cloudPut(CLOUD_SESSION,null);
+  cloudPut(CLOUD_SESSION,null);cloudPut(GARMIN_STATE,null);
   setCloudState({hash:null,at:null,pending:false,error:null,tried:0});
   // scope=local: only this phone signs out — the other apps on the same account stay signed in
   if(s){try{await cloudRaw('/auth/v1/logout?scope=local',{method:'POST',headers:{Authorization:'Bearer '+s.access}})}catch(e){}}
@@ -3222,6 +3263,50 @@ const cloudBackupText=async(id)=>{
 const fmtWhen=(t)=>{try{return new Date(t).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})}catch(e){return String(t)}};
 const cloudErrText=(e)=>e&&e.kind==='offline'?'No connection — try again with signal':(e&&e.message)||'Something went wrong';
 
+// === GARMIN (through intervals.icu) ===
+// Garmin syncs sleep, HRV and resting HR to a free intervals.icu account. The ironclad-garmin Edge Function in
+// the same Supabase project reads it there with the owner's intervals.icu key, which it keeps server-side (the
+// phone sends it once, to connect, and never stores it), and returns the last six weeks. They're kept in
+// ic17_wellness (part of backups, so the weekly coach email sees them) and feed readiness.
+const WELLNESS_MAX=60;
+const garminState=()=>cloudGet(GARMIN_STATE)||{};
+const setGarminState=(patch)=>{const s=Object.assign(garminState(),patch);cloudPut(GARMIN_STATE,s);try{window.dispatchEvent(new Event('ic-garmin'))}catch(e){}return s};
+const mergeWellness=(days)=>{
+  const m={};
+  const prev=ld('wellness',[]);
+  [...(Array.isArray(prev)?prev:[]),...(Array.isArray(days)?days:[])].forEach(x=>{if(x&&typeof x==='object'&&typeof x.d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x.d))m[x.d]=x});
+  const out=Object.keys(m).sort().slice(-WELLNESS_MAX).map(d=>m[d]);
+  sv('wellness',out);
+  return out;
+};
+const garminCall=(action,extra)=>cloudApi('/functions/v1/ironclad-garmin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action},extra||{}))});
+const garminResult=(r)=>{
+  if(!r||r.linked===false){setGarminState({linked:false,athlete:'',error:null});return {linked:false}}
+  const n=Array.isArray(r.days)?r.days.length:0;
+  mergeWellness(r.days);
+  setGarminState({linked:true,athlete:r.athlete||'',lastSync:Date.now(),error:null});
+  return {linked:true,n};
+};
+// Background sync: on open / back to the front, at most every 4 hours (10 minutes after a failed try).
+// force (Sync Now, or finding out whether this account is linked) skips the waits.
+let garminBusy=null;
+const garminSync=(force)=>{
+  if(garminBusy)return garminBusy;
+  if(!cloudSession())return Promise.resolve({skipped:'signed-out'});
+  const st=garminState();
+  if(!force){
+    if(st.linked===false)return Promise.resolve({skipped:'not-linked'});
+    if(st.tried&&Date.now()-st.tried<10*60000)return Promise.resolve({skipped:'tried'});
+    if(st.linked&&st.lastSync&&Date.now()-st.lastSync<4*3600000)return Promise.resolve({skipped:'recent'});
+  }
+  setGarminState({tried:Date.now()});
+  garminBusy=garminCall('sync').then(garminResult,e=>{if(e.kind!=='offline')setGarminState({error:e.message});throw e})
+    .finally(()=>{garminBusy=null});
+  return garminBusy;
+};
+const garminLink=(athleteId,apiKey)=>garminCall('link',{athleteId,apiKey}).then(garminResult);
+const garminUnlink=()=>garminCall('unlink').then(r=>{setGarminState({linked:false,athlete:'',lastSync:null,error:null});return r});
+
 const CloudCard=({showToast,restoreMode})=>{
   const[sess,setSess]=useState(cloudSession);
   const[st,setSt]=useState(cloudState);
@@ -3243,6 +3328,7 @@ const CloudCard=({showToast,restoreMode})=>{
       if(restoreMode){setBusy('');loadList();return}
       showToast('Signed in — backing up');
       cloudBackup('manual',false).then(r=>{if(r&&r.ok)showToast('Backed up to the cloud')}).catch(()=>{});
+      garminSync(true).catch(()=>{});
     }catch(e){setErr(cloudErrText(e))}
     setBusy('');
   };
@@ -3300,6 +3386,76 @@ const CloudCard=({showToast,restoreMode})=>{
         </div>
       ))}
       {!restoreMode&&<button className="btn btn-s" style={{width:'100%'}} disabled={!!busy} onClick={signOut}>Sign Out</button>}
+    </div>
+  );
+};
+
+const GarminCard=({showToast})=>{
+  const[sess,setSess]=useState(cloudSession);
+  const[st,setSt]=useState(garminState);
+  const[ath,setAth]=useState('');
+  const[key,setKey]=useState('');
+  const[busy,setBusy]=useState('');
+  const[err,setErr]=useState('');
+  useEffect(()=>{
+    const f=()=>{setSess(cloudSession());setSt(garminState())};
+    window.addEventListener('ic-cloud',f);window.addEventListener('ic-garmin',f);
+    return()=>{window.removeEventListener('ic-cloud',f);window.removeEventListener('ic-garmin',f)};
+  },[]);
+  // Signed in, but not known yet whether this account has Garmin connected (new phone, restored backup): ask once
+  useEffect(()=>{if(sess&&st.linked===undefined)garminSync(true).catch(()=>{})},[sess&&sess.uid]);
+  const connect=async()=>{
+    setBusy('link');setErr('');
+    try{const r=await garminLink(ath.trim(),key.trim());setKey('');showToast('Garmin connected — '+r.n+' day'+(r.n===1?'':'s')+' of data')}
+    catch(e){setErr(cloudErrText(e))}
+    setBusy('');
+  };
+  const syncNow=async()=>{
+    setBusy('sync');setErr('');
+    try{const r=await garminSync(true);if(r&&r.linked)showToast('Garmin data updated')}
+    catch(e){setErr(cloudErrText(e))}
+    setBusy('');
+  };
+  const disconnect=async()=>{
+    if(!confirm('Disconnect Garmin? Your intervals.icu key is deleted from your cloud account. Data already downloaded stays on this phone.'))return;
+    setBusy('unlink');setErr('');
+    try{await garminUnlink();showToast('Garmin disconnected')}
+    catch(e){setErr(cloudErrText(e))}
+    setBusy('');
+  };
+  const inp={width:'100%',textAlign:'left',marginBottom:8};
+  const errLine=(err||st.error)?<div className="garmin-err" style={{fontSize:12,color:'var(--org)',lineHeight:1.5,marginBottom:8}}>{err||st.error}</div>:null;
+  if(!sess)return <div className="garmin-hint" style={{fontSize:12,color:'var(--t2)',lineHeight:1.5}}>Sign in to Cloud Backup above first — your Garmin data comes in through your cloud account.</div>;
+  if(st.linked){
+    const days=ld('wellness',[]);const last=days.length?days[days.length-1]:null;
+    const line=last?[last.sleep!=null&&'Sleep '+fmtSleep(last.sleep),last.hrv!=null&&'HRV '+Math.round(last.hrv),last.rhr!=null&&'Resting HR '+Math.round(last.rhr)].filter(Boolean).join(' · '):'';
+    return (
+      <div>
+        <div style={{fontSize:12,lineHeight:1.7,marginBottom:10}}>
+          <div>Connected{st.athlete&&st.athlete!=='0'?' ('+st.athlete+')':''} · last sync <b className="garmin-status" style={{color:st.error?'var(--org)':'var(--grn)'}}>{st.lastSync?fmtWhen(st.lastSync):'not yet'}</b></div>
+          {last&&<div className="garmin-last" style={{color:'var(--t2)'}}>{fmtDate(last.d+'T12:00:00')}: {line||'no sleep or HRV yet'}</div>}
+        </div>
+        {errLine}
+        <button className="btn btn-g" style={{width:'100%',marginBottom:8}} disabled={!!busy} onClick={syncNow}>{busy==='sync'?'Syncing…':'Sync Now'}</button>
+        <button className="btn btn-s" style={{width:'100%'}} disabled={!!busy} onClick={disconnect}>{busy==='unlink'?'Disconnecting…':'Disconnect'}</button>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <div style={{fontSize:12,color:'var(--t2)',lineHeight:1.55,marginBottom:10}}>
+        Readiness can use last night's sleep, HRV and resting heart rate from your Garmin, through a free intervals.icu account:
+        <ol style={{margin:'6px 0 0 18px',padding:0}}>
+          <li>Sign up at intervals.icu and connect Garmin (Settings → Connections), with wellness data on.</li>
+          <li>On intervals.icu, open Settings → Developer Settings and copy your athlete ID and API key.</li>
+          <li>Paste them here. The key is checked once and kept on your cloud account — not on this phone.</li>
+        </ol>
+      </div>
+      <input className="inp" style={inp} autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="Athlete ID (e.g. i123456)" value={ath} onChange={e=>setAth(e.target.value)} />
+      <input className="inp" style={inp} type="password" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="API key" value={key} onChange={e=>setKey(e.target.value)}
+        onKeyDown={e=>{if(e.key==='Enter'&&key.trim()&&!busy)connect()}} />
+      {errLine}
+      <button className="btn btn-g" style={{width:'100%'}} disabled={!key.trim()||!!busy} onClick={connect}>{busy==='link'?'Checking with intervals.icu…':'Connect Garmin'}</button>
     </div>
   );
 };
@@ -3487,6 +3643,11 @@ const SettingsTab=({showToast})=>{
           <CloudCard showToast={showToast} />
         </div>
 
+        <div className="section-t">Garmin Recovery</div>
+        <div className="card" style={{padding:16,borderLeft:'3px solid var(--grn)'}}>
+          <GarminCard showToast={showToast} />
+        </div>
+
         <div className="section-t">Data</div>
         <div className="card" style={{padding:16}}>
           <div style={{fontSize:12,color:'var(--t2)',marginBottom:8,lineHeight:1.5}}>Back up before reinstalling or switching phones. Export opens the share sheet — choose <b>Save to Files</b>.</div>
@@ -3545,8 +3706,8 @@ const App=()=>{
   useEffect(()=>{const f=()=>setUpdateReady(true);window.addEventListener('ic-update-ready',f);return()=>window.removeEventListener('ic-update-ready',f)},[]);
   // Cloud backup in the background: on open, when brought back to the front, and when signal returns
   useEffect(()=>{
-    const front=()=>{if(document.visibilityState==='visible')cloudAuto('daily')};
-    const online=()=>cloudAuto('daily');
+    const front=()=>{if(document.visibilityState==='visible'){cloudAuto('daily');garminSync(false).catch(()=>{})}};
+    const online=()=>{cloudAuto('daily');garminSync(false).catch(()=>{})};
     const t=setTimeout(front,1500);
     document.addEventListener('visibilitychange',front);window.addEventListener('online',online);
     return()=>{clearTimeout(t);document.removeEventListener('visibilitychange',front);window.removeEventListener('online',online)};

@@ -25,7 +25,16 @@ const server = http.createServer((req, res) => {
 // Mock Supabase (sign-in + the ironclad_backups table) on its own port, so the app's requests are
 // cross-origin with CORS exactly like the real project. MOCK.offline drops every connection.
 const MOCK = {};
-const mockReset = () => Object.assign(MOCK, { rows: [], nextId: 1, offline: false, expireNext: false, refreshes: 0, calls: [], tokens: new Set(), refreshTokens: new Set() });
+const mockReset = () => Object.assign(MOCK, { rows: [], nextId: 1, offline: false, expireNext: false, refreshes: 0, calls: [], tokens: new Set(), refreshTokens: new Set(),
+  garmin: { linked: false, key: null, revoked: false }, garminCalls: [], garminBodies: [] });
+// Garmin nights as the ironclad-garmin function returns them: 20 normal nights, then a rough last night
+const lday = (t) => { const d = new Date(t); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+const garminDays = () => {
+  const out = [];
+  for (let i = 20; i >= 1; i--) out.push({ d: lday(Date.now() - i * 86400000), sleep: 7.5, hrv: 55, rhr: 50 });
+  out.push({ d: lday(Date.now()), sleep: 5.5, sleepScore: 48, hrv: 44, rhr: 57 });
+  return out;
+};
 mockReset();
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'apikey, authorization, content-type, prefer', 'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS' };
 const mock = http.createServer((req, res) => {
@@ -50,6 +59,20 @@ const mock = http.createServer((req, res) => {
       const r = issue(); delete r.user; return send(200, r);
     }
     if (u.pathname === '/auth/v1/logout') return send(204);
+    if (u.pathname === '/functions/v1/ironclad-garmin') {
+      const tok = (req.headers.authorization || '').replace(/^Bearer /, '');
+      if (!MOCK.tokens.has(tok)) return send(401, { error: 'Sign in again' });
+      MOCK.garminCalls.push(body.action); MOCK.garminBodies.push(body);
+      if (body.action === 'link') {
+        if (body.apiKey !== 'iv-good-key') return send(400, { error: "intervals.icu didn't accept that API key and athlete ID" });
+        Object.assign(MOCK.garmin, { linked: true, key: body.apiKey, revoked: false });
+        return send(200, { ok: true, linked: true, athlete: body.athleteId || '0', days: garminDays() });
+      }
+      if (body.action === 'unlink') { Object.assign(MOCK.garmin, { linked: false, key: null }); return send(200, { ok: true, linked: false }); }
+      if (!MOCK.garmin.linked) return send(200, { ok: true, linked: false });
+      if (MOCK.garmin.revoked) return send(409, { linked: true, error: 'intervals.icu no longer accepts the saved key — connect again in Settings' });
+      return send(200, { ok: true, linked: true, athlete: 'i42', days: garminDays() });
+    }
     if (u.pathname === '/rest/v1/ironclad_backups') {
       const tok = (req.headers.authorization || '').replace(/^Bearer /, '');
       if (!MOCK.tokens.has(tok)) return send(401, { code: 'PGRST301', message: 'JWT expired' });
@@ -855,6 +878,86 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     assert(after.n === 2 && after.bw === 81.5, 'restore did not bring the data back: ' + JSON.stringify(after));
     assert(after.signedIn, 'restore signed the phone out');
     assert(!(await text(page)).includes('Moving from another copy'), 'first-run card still shown after restore');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('Garmin: connect through intervals.icu; the key never stays on the phone; readiness reads last night against your normal', async () => {
+    mockReset();
+    const { ctx, page, errors } = await fresh(oneWorkout, { cloud: true });
+    await tab(page, 'Settings');
+    assert((await text(page)).includes('Sign in to Cloud Backup above first'), 'no hint to sign in first');
+    await cloudLogin(page);
+    await page.waitForSelector('text=Signed in:');
+    await waitFor(() => MOCK.garminCalls.includes('sync'), 'did not check whether Garmin is connected');
+    await page.waitForSelector('button:has-text("Connect Garmin")');
+    await page.locator('input[placeholder^="Athlete ID"]').fill('i42');
+    await page.locator('input[placeholder="API key"]').fill('iv-wrong-key');
+    await page.locator('button', { hasText: 'Connect Garmin' }).click();
+    await page.waitForSelector('.garmin-err:has-text("didn\'t accept")');
+    await page.locator('input[placeholder="API key"]').fill('iv-good-key');
+    await page.locator('button', { hasText: 'Connect Garmin' }).click();
+    await page.waitForSelector('.garmin-status');
+    const link = MOCK.garminBodies.filter(b => b.action === 'link').pop();
+    assert(link.athleteId === 'i42' && link.apiKey === 'iv-good-key' && MOCK.garmin.linked, 'link request wrong: ' + JSON.stringify(link));
+    const stored = await page.evaluate(() => JSON.stringify(localStorage) + backupJSON());
+    assert(!stored.includes('iv-good-key') && !stored.includes('iv-wrong-key'), 'intervals.icu key kept on the phone or in backups');
+    assert((await page.evaluate(() => ld('wellness', []).length)) === 21, 'Garmin nights not saved');
+    assert((await page.locator('.garmin-last').innerText()).includes('Sleep 5h30 · HRV 44 · Resting HR 57'), 'last night not shown');
+    const ft = await page.evaluate(() => computeReadiness(ld('history', []), 0).factors.map(f => f.t + ' ' + f.d).join(' | '));
+    assert(ft.includes('Short sleep (5h30) -10') && ft.includes('HRV 44 (−20% vs your normal) -12') && ft.includes('Resting HR 57 (+7 vs your normal) -8'), 'Garmin readiness factors (capped at -30): ' + ft);
+    await tab(page, 'Workout');
+    const line = await page.locator('.garmin-line').innerText();
+    assert(line.includes('Garmin: Sleep 5h30 · HRV 44 (−20%) · RHR 57 (+7)'), 'Today card Garmin line: ' + line);
+    await tab(page, 'Settings');
+    const before = MOCK.garminCalls.length;
+    await page.locator('button', { hasText: 'Sync Now' }).click();
+    await waitFor(() => MOCK.garminCalls.length === before + 1, 'Sync Now');
+    page.once('dialog', d => d.accept());
+    await page.locator('button', { hasText: 'Disconnect' }).click();
+    await page.waitForSelector('button:has-text("Connect Garmin")');
+    assert(!MOCK.garmin.linked && MOCK.garmin.key === null, 'key not removed from the cloud');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('Garmin: background sync waits 4 hours, stays quiet when not connected, flags a revoked key; an unsynced night is shown but not scored', async () => {
+    mockReset();
+    Object.assign(MOCK.garmin, { linked: true, key: 'iv-good-key' });
+    const { ctx, page, errors } = await fresh(oneWorkout, { cloud: true });
+    await tab(page, 'Settings');
+    await cloudLogin(page);
+    await page.waitForSelector('.garmin-status');
+    const n1 = MOCK.garminCalls.length;
+    await page.evaluate(() => garminSync(false));
+    assert(MOCK.garminCalls.length === n1, 'synced again straight away');
+    const age = (h) => page.evaluate((h) => { const s = JSON.parse(localStorage.getItem('ic17_garminState')); s.lastSync = s.tried = Date.now() - h * 3600000; localStorage.setItem('ic17_garminState', JSON.stringify(s)); }, h);
+    await age(5);
+    await page.evaluate(() => garminSync(false));
+    assert(MOCK.garminCalls.length === n1 + 1, 'no background sync after 4 hours');
+    MOCK.garmin.revoked = true;
+    await age(5);
+    await page.evaluate(() => garminSync(false).catch(() => {}));
+    await page.waitForSelector('.garmin-err:has-text("connect again")');
+    assert(await page.evaluate(() => garminState().linked === true), 'a revoked key looked disconnected');
+    MOCK.garmin.linked = false; MOCK.garmin.revoked = false;
+    await page.evaluate(() => garminSync(true));
+    await page.waitForSelector('button:has-text("Connect Garmin")');
+    const n2 = MOCK.garminCalls.length;
+    await age(5);
+    await page.evaluate(() => garminSync(false));
+    assert(MOCK.garminCalls.length === n2, 'background sync while Garmin is not connected');
+    const r = await page.evaluate(() => {
+      const w = [...Array(10)].map((_, i) => ({ d: localDay(Date.now() - (i + 2) * 86400000), hrv: 55, rhr: 50, sleep: 7.5 }));
+      w.push({ d: localDay(Date.now() - 86400000), sleep: 4.5, hrv: 30, rhr: 65 });
+      return computeReadiness(ld('history', []), 0, w);
+    });
+    assert(r.garmin && !r.garmin.fresh && !r.factors.some(f => /sleep|HRV|Resting/.test(f.t)), 'an old night was scored: ' + JSON.stringify(r.factors));
+    assert(await page.evaluate(() => garminLine(computeReadiness(ld('history', []), 0, [{ d: localDay(Date.now() - 86400000), sleep: 6 }]).garmin)) === 'Garmin, yesterday: Sleep 6h00', 'stale night label');
+    page.once('dialog', d => d.accept());
+    await page.locator('button', { hasText: 'Sign Out' }).click();
+    await page.waitForSelector('.garmin-hint');
+    assert(await page.evaluate(() => localStorage.getItem('ic17_garminState') === null), 'Garmin link status kept after sign-out');
     assert(errors.length === 0, 'page errors: ' + errors.join('; '));
     await ctx.close();
   });

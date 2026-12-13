@@ -19,11 +19,22 @@ A Home Screen app keeps its **own** storage, separate from Safari and from any o
 - Sign-in tokens stay on the phone: they are never exported, uploaded or restored.
 - BudgetVault's **Delete account** deletes the shared account, and with it these cloud backups. The data on your phone is not affected.
 
+## Garmin recovery
+**Settings → Garmin Recovery** (needs Cloud Backup sign-in) brings last night's sleep, HRV and resting heart rate into **Readiness**, through a free [intervals.icu](https://intervals.icu) account:
+1. Sign up at intervals.icu and connect Garmin (Settings → Connections), with wellness data on.
+2. On intervals.icu, open Settings → Developer Settings and copy your athlete ID and API key.
+3. Paste them into the app and tap **Connect Garmin**.
+
+- The `ironclad-garmin` Edge Function (`supabase/functions/ironclad-garmin/`) checks the key with intervals.icu once, then keeps it in `public.ironclad_garmin_links`. That table has row-level security with no client policies, so no phone or user token can read it; only the function can, with the project's secret key. The key is never stored on the phone or in backups.
+- The app syncs when it opens, at most every 4 hours, or with **Sync Now**. It keeps six weeks of nights in `ic17_wellness`, which is part of backups.
+- Readiness compares last night with your own previous four weeks. Under 6.5 h of sleep, HRV 10%+ below your normal, or resting HR 4+ bpm above it each lower the score, by at most 30 in total. A night that hasn't synced yet is shown but not scored.
+- Deploy the function with `verify_jwt = false`: it checks the caller's Supabase session itself, which works with both the legacy and the new API keys.
+
 ## Coach
 The app learns from every logged set (each exercise keeps its last 12 sessions):
 - **Targets.** Empty kg/rep boxes show the coach's numbers in grey, and tapping **Log** uses them. The coach adds reps, then weight, in the jumps you actually use. It makes two jumps if you beat the top of the range by 2+ reps, and resets about 10% after two misses or a 3-session stall. A new phase's rep range starts from your estimated max. Band exercises move up a band.
 - **Knee pain rule.** The day after a session that loaded the knee, the Today card asks how the knee is that morning. If it was above 2/5 then, or at the end of the session, knee-loading lifts hold their load. Two flagged sessions in a row make them about 10% lighter. A 3+/5 check-in before a workout makes them about 20% lighter that day.
-- **Readiness** is on the Today card. **Lighter day** takes about 10% off that day's targets.
+- **Readiness** is on the Today card, with last night's Garmin numbers when connected. **Lighter day** takes about 10% off that day's targets.
 - **Pace.** Day cards show how long your sessions really take. **Progress → Coach** sums up what it has learned.
 
 ## Editing the app
@@ -34,7 +45,7 @@ The app learns from every logged set (each exercise keeps its last 12 sessions):
 ```sh
 npm install            # React (vendored into vendor/) + Babel (used by the build)
 npm run build          # src/index.html -> index.html + sw.js
-npm test               # build + end-to-end tests (needs Playwright; set CHROME_PATH if needed)
+npm test               # build + Edge Function unit tests + end-to-end tests (needs Playwright; set CHROME_PATH if needed)
 npm run assets         # re-render icons/ and splash/ from icons/icon.svg
 ```
 
@@ -45,5 +56,7 @@ npm run assets         # re-render icons/ and splash/ from icons/icon.svg
 | `build.js` | Pre-compiles the JSX, stamps the version, writes `index.html` + `sw.js` |
 | `vendor/` | React 18 production builds (served locally so the app works offline) |
 | `manifest.webmanifest`, `icons/`, `splash/` | Home-screen install metadata, icon and launch screens |
-| `tests/e2e.js` | End-to-end tests (install assets, offline, full-body coverage, sessions, backups, coach, cloud backup against a mock Supabase) |
+| `supabase/functions/ironclad-garmin/` | Edge Function: Garmin wellness from intervals.icu (key kept server-side) |
+| `tests/e2e.js` | End-to-end tests (install assets, offline, full-body coverage, sessions, backups, coach, cloud backup and Garmin against a mock Supabase) |
+| `tests/garmin-function.js` | Unit tests for the Edge Function against a fake intervals.icu, Auth and PostgREST |
 | `tools/` | Asset renderer and the iPhone screen-size list |

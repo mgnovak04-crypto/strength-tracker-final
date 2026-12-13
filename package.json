@@ -1,11 +1,11 @@
 {
   "name": "ironclad-pro",
-  "version": "20.1.0",
+  "version": "20.2.0",
   "private": true,
   "description": "IronClad Pro — knee-safe full-body strength tracker (installable PWA)",
   "scripts": {
     "build": "node build.js",
-    "test": "node build.js && node tests/e2e.js",
+    "test": "node build.js && node tests/garmin-function.js && node tests/e2e.js",
     "assets": "node tools/render-assets.js"
   },
   "devDependencies": {
