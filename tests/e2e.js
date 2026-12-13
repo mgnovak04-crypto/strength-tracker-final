@@ -22,11 +22,13 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 
-// Mock Supabase (sign-in + the ironclad_backups table) on its own port, so the app's requests are
+// Mock Supabase (sign-in, the ironclad_backups and ironclad_sync tables) on its own port, so the app's requests are
 // cross-origin with CORS exactly like the real project. MOCK.offline drops every connection.
 const MOCK = {};
 const mockReset = () => Object.assign(MOCK, { rows: [], nextId: 1, offline: false, expireNext: false, refreshes: 0, calls: [], tokens: new Set(), refreshTokens: new Set(),
   pairs: new Map(), password: 'right-pw', recovers: [], emailLimit: false,
+  // ironclad_sync: one row (rev bumps on every write, PATCH only lands on the rev it names, like the real table)
+  sync: null, syncWrites: 0, syncLimit: false, beforeSyncWrite: null,
   garmin: { linked: false, key: null, revoked: false }, garminCalls: [], garminBodies: [] });
 // What Supabase's "Reset Password" email link hands the app: a one-off sign-in after the # in the address
 const recoveryLink = (base) => {
@@ -45,7 +47,7 @@ const garminDays = () => {
   return out;
 };
 mockReset();
-const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'apikey, authorization, content-type, prefer', 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS' };
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'apikey, authorization, content-type, prefer', 'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS' };
 const mock = http.createServer((req, res) => {
   if (MOCK.offline) { req.socket.destroy(); return; }
   const send = (code, obj) => { res.writeHead(code, Object.assign({ 'Content-Type': 'application/json' }, CORS)); res.end(obj === undefined ? '' : JSON.stringify(obj)); };
@@ -99,6 +101,26 @@ const mock = http.createServer((req, res) => {
       if (MOCK.garmin.revoked) return send(409, { linked: true, error: 'intervals.icu no longer accepts the saved key — connect again in Settings' });
       return send(200, { ok: true, linked: true, athlete: 'i42', days: garminDays() });
     }
+    if (u.pathname === '/rest/v1/ironclad_sync') {
+      const tok = (req.headers.authorization || '').replace(/^Bearer /, '');
+      if (!MOCK.tokens.has(tok)) return send(401, { code: 'PGRST301', message: 'JWT expired' });
+      const sel = (row) => { const out = {}; (u.searchParams.get('select') || 'rev').split(',').forEach(c => { out[c] = row[c]; }); return out; };
+      if (req.method === 'GET') return send(200, MOCK.sync ? [sel(MOCK.sync)] : []);
+      if (req.method === 'POST' || req.method === 'PATCH') {
+        // a test can make "another copy" write first, right before this one lands
+        if (MOCK.beforeSyncWrite) { const f = MOCK.beforeSyncWrite; MOCK.beforeSyncWrite = null; f(); }
+        if (MOCK.syncLimit) return send(400, { code: 'P0001', message: 'IronClad sync limit reached (300 changes an hour)' });
+        if (!body || typeof body.data !== 'object' || Array.isArray(body.data) || !body.app_version) return send(400, { code: '23514', message: 'bad row' });
+        if (req.method === 'POST') {
+          if (MOCK.sync) return send(409, { code: '23505', message: 'duplicate key value violates unique constraint "ironclad_sync_pkey"' });
+          MOCK.sync = { rev: 1, data: body.data, device: body.device, app_version: body.app_version }; MOCK.syncWrites++;
+          return send(201, [sel(MOCK.sync)]);
+        }
+        if (u.searchParams.get('user_id') !== 'eq.user-1' || !MOCK.sync || u.searchParams.get('rev') !== 'eq.' + MOCK.sync.rev) return send(200, []);
+        MOCK.sync = { rev: MOCK.sync.rev + 1, data: body.data, device: body.device, app_version: body.app_version }; MOCK.syncWrites++;
+        return send(200, [sel(MOCK.sync)]);
+      }
+    }
     if (u.pathname === '/rest/v1/ironclad_backups') {
       const tok = (req.headers.authorization || '').replace(/^Bearer /, '');
       if (!MOCK.tokens.has(tok)) return send(401, { code: 'PGRST301', message: 'JWT expired' });
@@ -117,6 +139,7 @@ const mock = http.createServer((req, res) => {
 let passed = 0, failed = 0;
 const results = [];
 async function test(name, fn) {
+  if (process.env.ONLY && !name.includes(process.env.ONLY)) return; // ONLY=sync npm test runs just those
   try { await fn(); passed++; results.push('PASS ' + name); }
   catch (e) { failed++; results.push('FAIL ' + name + '\n     ' + (e && e.message || e).split('\n')[0]); }
 }
@@ -903,7 +926,7 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     const hist = [{ day: 'Full Body B', phase: 1, trainPhase: 1, date: '2026-12-10', pct: 90 }, { day: 'Full Body A', phase: 1, trainPhase: 1, date: '2026-12-08', pct: 85 }];
     MOCK.rows.push({ id: 7, created_at: '2026-12-10T18:00:00Z', app_version: '20.1.0', reason: 'workout', workouts: 2, latest_workout: '2026-12-10', data_hash: 'h', data: { ic17_history: JSON.stringify(hist), ic17_bodyweight: '81.5', _meta: { app: 'IronClad Pro' } } });
     const { ctx, page, errors } = await fresh(null, { cloud: true });
-    await page.locator('button', { hasText: 'Restore From Cloud' }).click();
+    await page.locator('button', { hasText: 'Sign In to Sync' }).click();
     await cloudLogin(page);
     await page.waitForSelector('.cloud-row');
     assert((await text(page)).includes('2 workouts'), 'backup list missing workouts');
@@ -1086,8 +1109,8 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     assert(line.includes('Garmin: Sleep 5h30 · HRV 44 (−20%) · RHR 57 (+7)'), 'Today card Garmin line: ' + line);
     await tab(page, 'Settings');
     const before = MOCK.garminCalls.length;
-    await page.locator('button', { hasText: 'Sync Now' }).click();
-    await waitFor(() => MOCK.garminCalls.length === before + 1, 'Sync Now');
+    await page.locator('button', { hasText: 'Update Garmin Data' }).click();
+    await waitFor(() => MOCK.garminCalls.length === before + 1, 'Update Garmin Data');
     page.once('dialog', d => d.accept());
     await page.locator('button', { hasText: 'Disconnect' }).click();
     await page.waitForSelector('button:has-text("Connect Garmin")');
@@ -1133,6 +1156,328 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     await page.locator('button', { hasText: 'Sign Out' }).click();
     await page.waitForSelector('.garmin-hint');
     assert(await page.evaluate(() => localStorage.getItem('ic17_garminState') === null), 'Garmin link status kept after sign-out');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  // ---- Two-way sync: two copies (the website and the Home Screen app keep separate storage) ----
+  const copyOf = async (seed) => {
+    const c = await fresh(seed, { cloud: true });
+    await tab(c.page, 'Settings');
+    await cloudLogin(c.page);
+    await c.page.waitForSelector('.sync-status');
+    return c;
+  };
+  // Wait for any sync in flight, then run one and return what it did
+  const syncIt = (page) => page.evaluate(async () => { while (syncBusy) await new Promise(r => setTimeout(r, 50)); const r = await syncNow('manual'); while (syncBusy) await new Promise(r2 => setTimeout(r2, 50)); return r; });
+  const L = (page, k, d) => page.evaluate(([k, d]) => ld(k, d), [k, d]);
+  const twoWorkouts = () => {
+    localStorage.setItem('ic17_history', JSON.stringify([
+      { day: 'Full Body B', phase: 1, trainPhase: 1, date: '2026-12-10', start: '2026-12-10T06:02:00.000Z', duration: 2700, volume: 5000, pct: 90 },
+      { day: 'Full Body A', phase: 1, trainPhase: 1, date: '2026-12-08', start: '2026-12-08T06:01:00.000Z', duration: 2600, volume: 4800, pct: 85 }]));
+    localStorage.setItem('ic17_bodyweight', '84');
+    localStorage.setItem('ic17_phase', '2');
+    localStorage.setItem('ic17_weekDone', JSON.stringify({ 'Full Body B': '2026-12-10' }));
+  };
+
+  await test('sync: the website and the Home Screen app share workouts, runs, weigh-ins, settings and deletions both ways', async () => {
+    mockReset();
+    const A = await copyOf(twoWorkouts);                       // the Home Screen app, in daily use
+    await waitFor(() => MOCK.sync && MOCK.sync.data.k.history, 'the app did not share its data');
+    assert(MOCK.sync.data.k.history.v.every(h => typeof h.id === 'string'), 'workouts were shared without ids');
+    assert(!MOCK.sync.data.k.cloudSession && !MOCK.sync.data.k.appVersion && !MOCK.sync.data.k._syncT, 'device-only items were shared');
+    const B = await copyOf(null);                              // the website, never used
+    await waitFor(() => L(B.page, 'history', []).then(h => h.length === 2), 'the website did not get the workouts');
+    assert(await L(B.page, 'bodyweight', 0) === 84 && await L(B.page, 'phase', 1) === 2, 'settings did not come across');
+    await B.page.waitForSelector('text=Synced with your other IronClad');
+    await tab(B.page, 'Workout');
+    assert(!(await text(B.page)).includes('Moving from another copy'), 'first-run card still offered after syncing');
+    // The website logs a run and a weigh-in; the app gets them
+    await B.page.evaluate(() => { sv('runLog', [{ id: newId('r'), date: '2026-12-12', dist: 5, dur: 30, pace: 6, type: 'easy', cal: 400 }]); const w = ld('weightLog', []); w.push({ id: newId('w'), kg: 83.6, date: '2026-12-12' }); sv('weightLog', w); });
+    await syncIt(B.page);
+    const r = await syncIt(A.page);
+    assert(r.ok && r.changed.includes('runLog') && r.changed.includes('weightLog'), 'the app did not take the new run/weigh-in: ' + JSON.stringify(r));
+    assert((await L(A.page, 'runLog', [])).length === 1 && (await L(A.page, 'weightLog', []))[0].kg === 83.6, 'run/weigh-in missing on the app');
+    // The app finishes a workout (the real screens); the website gets it
+    await tab(A.page, 'Workout');
+    await openDay(A.page, 'Core Focus');
+    assert(await A.page.evaluate(() => syncNow('poll')).then(x => x.skipped === 'busy'), 'synced in the middle of a workout');
+    await A.page.locator('button', { hasText: 'Save Workout' }).click();
+    await A.page.locator('button', { hasText: 'Done' }).click();
+    await A.page.waitForSelector('.tabs');
+    await waitFor(() => MOCK.sync.data.k.history.v.length === 3, 'the finished workout was not shared');
+    await syncIt(B.page);
+    const bh = await L(B.page, 'history', []);
+    assert(bh.length === 3 && bh[0].day === 'Core Focus' && typeof bh[0].id === 'string', 'the website did not get the new workout: ' + JSON.stringify(bh.map(h => h.day)));
+    // The website deletes a workout (Progress → X): it goes from the app too, and stays gone
+    await tab(B.page, 'Progress');
+    B.page.once('dialog', d => d.accept());
+    await B.page.locator('.hist-item', { hasText: 'Full Body A' }).locator('button').click();
+    await B.page.waitForSelector('.tabs');
+    await waitFor(() => MOCK.sync.data.k.history.v.length === 2, 'the deletion was not shared');
+    await syncIt(A.page);
+    const ah = await L(A.page, 'history', []);
+    assert(ah.length === 2 && !ah.some(h => h.day === 'Full Body A'), 'the deleted workout is still on the app');
+    await syncIt(B.page); await syncIt(A.page);
+    assert((await L(B.page, 'history', [])).length === 2, 'the deleted workout came back');
+    // A setting changed on the app reaches the website; the screens show it without a reload
+    await A.page.evaluate(() => sv('weightGoal', 78));
+    await syncIt(A.page); await syncIt(B.page);
+    await tab(B.page, 'Settings');
+    assert(await L(B.page, 'weightGoal', 0) === 78, 'goal did not sync');
+    // Once both agree, syncing again writes nothing (no ping-pong between the copies)
+    const w0 = MOCK.syncWrites;
+    for (let i = 0; i < 2; i++) { await syncIt(A.page); await syncIt(B.page); }
+    assert(MOCK.syncWrites === w0, 'the copies keep rewriting the same data: ' + (MOCK.syncWrites - w0));
+    const canonOf = (page) => page.evaluate(() => canon(syncLocal(0).k));
+    assert(await canonOf(A.page) === await canonOf(B.page), 'the two copies ended up different');
+    assert(A.errors.length === 0 && B.errors.length === 0, 'page errors: ' + A.errors.concat(B.errors).join('; '));
+    await A.ctx.close(); await B.ctx.close();
+  });
+
+  await test('sync: both copies changed offline — nothing is lost; a copy that writes first makes the other merge, not overwrite', async () => {
+    mockReset();
+    const A = await copyOf(twoWorkouts);
+    await waitFor(() => MOCK.sync && MOCK.sync.data.k.history, 'no shared copy');
+    const B = await copyOf(null);
+    await waitFor(() => L(B.page, 'history', []).then(h => h.length === 2), 'the website did not get the workouts');
+    MOCK.offline = true;
+    await A.page.evaluate(() => {
+      const h = ld('history', []); h.unshift({ id: newId('h'), day: 'Full Body A', phase: 2, date: '2026-12-12', start: '2026-12-12T06:00:00.000Z', duration: 2500, volume: 4900, pct: 100 }); sv('history', h);
+      sv('weightLog', [...ld('weightLog', []), { id: newId('w'), kg: 83.2, date: '2026-12-12' }]);
+      sv('proteinLog', { ...ld('proteinLog', {}), '2026-12-12': 120 });
+    });
+    await new Promise(r => setTimeout(r, 30));
+    await B.page.evaluate(() => {
+      const h = ld('history', []); h.unshift({ id: newId('h'), day: 'Plyo Session', phase: 2, date: '2026-12-12', start: '2026-12-12T17:00:00.000Z', duration: 1800, volume: 0, pct: 100 }); sv('history', h);
+      sv('runLog', [{ id: newId('r'), date: '2026-12-12', dist: 4, dur: 25, pace: 6.25, type: 'easy', cal: 300 }]);
+      sv('proteinLog', { ...ld('proteinLog', {}), '2026-12-11': 150 });
+      sv('phase', 3);
+    });
+    await A.page.evaluate(() => syncNow('manual').catch(() => {}));
+    await B.page.evaluate(() => syncNow('manual').catch(() => {}));
+    await waitFor(() => B.page.evaluate(() => !syncBusy && syncState().offline === true), 'offline not noted');
+    await tab(B.page, 'Settings');
+    await B.page.waitForSelector('.sync-status:has-text("Waiting for signal")');
+    MOCK.offline = false;
+    await syncIt(A.page); await syncIt(B.page); await syncIt(A.page);
+    for (const c of [A, B]) {
+      const d = await c.page.evaluate(() => ({ h: ld('history', []).map(x => x.day), runs: ld('runLog', []).length, w: ld('weightLog', []).length, p: ld('proteinLog', {}), phase: ld('phase', 1) }));
+      assert(d.h.length === 4 && d.h.includes('Plyo Session') && d.h.filter(x => x === 'Full Body A').length === 2, 'workouts lost: ' + JSON.stringify(d.h));
+      assert(d.runs === 1 && d.w === 1 && d.p['2026-12-12'] === 120 && d.p['2026-12-11'] === 150 && d.phase === 3, 'changes lost: ' + JSON.stringify(d));
+    }
+    // Another copy writes between this copy's read and its write: the write is refused, it re-reads and merges
+    const rev0 = MOCK.sync.rev;
+    MOCK.beforeSyncWrite = () => {
+      const d = JSON.parse(JSON.stringify(MOCK.sync.data));
+      d.k.weightLog.v.push({ id: 'w-other', kg: 83, date: '2026-12-13' }); d.k.weightLog.t = Date.now();
+      MOCK.sync = Object.assign({}, MOCK.sync, { rev: MOCK.sync.rev + 1, data: d });
+    };
+    await A.page.evaluate(() => sv('bodyweight', 82.8));
+    const r = await syncIt(A.page);
+    assert(r.ok, 'sync gave up after the race: ' + JSON.stringify(r));
+    assert(MOCK.sync.rev === rev0 + 2, 'expected the other write and then this one, rev ' + MOCK.sync.rev);
+    assert(MOCK.sync.data.k.weightLog.v.some(x => x.id === 'w-other') && MOCK.sync.data.k.bodyweight.v === 82.8, 'one of the two writes was lost');
+    assert((await L(A.page, 'weightLog', [])).some(x => x.id === 'w-other'), 'the other copy\'s weigh-in is not here');
+    assert(A.errors.length === 0 && B.errors.length === 0, 'page errors: ' + A.errors.concat(B.errors).join('; '));
+    await A.ctx.close(); await B.ctx.close();
+  });
+
+  await test('sync: an old copy never wins over the one in use, and its first merge is backed up to the cloud first', async () => {
+    mockReset();
+    const A = await copyOf(twoWorkouts);
+    await waitFor(() => MOCK.sync && MOCK.sync.data.k.history, 'no shared copy');
+    await waitFor(() => MOCK.rows.length === 1, 'sign-in backup');
+    const stale = () => {
+      localStorage.setItem('ic17_history', JSON.stringify([{ day: 'Full Body C', phase: 1, trainPhase: 1, date: '2026-06-01', start: '2026-06-01T07:00:00.000Z', duration: 2000, volume: 3000, pct: 70 }]));
+      localStorage.setItem('ic17_bodyweight', '95');
+      localStorage.setItem('ic17_phase', '1');
+      localStorage.setItem('ic17_weekDone', JSON.stringify({ 'Full Body A': '2026-06-01' }));
+      localStorage.setItem('ic17_dayLog_FullBodyA_p1', JSON.stringify({ squat: [{ w: '60', r: '8', done: true, at: '2026-06-01' }] }));
+    };
+    const C = await copyOf(stale);                             // an old copy, last used in June
+    await waitFor(() => L(C.page, 'history', []).then(h => h.length === 3), 'the old copy did not merge');
+    const pre = MOCK.rows.find(x => x.data && x.data.ic17_bodyweight === '95');
+    assert(pre && pre.workouts === 1, 'the old copy was not backed up before its first merge');
+    const d = await C.page.evaluate(() => ({ bw: ld('bodyweight', 0), phase: ld('phase', 1), wd: ld('weekDone', {}) }));
+    assert(d.bw === 84 && d.phase === 2 && JSON.stringify(d.wd) === JSON.stringify({ 'Full Body B': '2026-12-10' }), 'the old copy\'s values won: ' + JSON.stringify(d));
+    await syncIt(A.page);
+    const a = await A.page.evaluate(() => ({ n: ld('history', []).length, bw: ld('bodyweight', 0), board: ld('dayLog_FullBodyA_p1', null) }));
+    assert(a.n === 3 && a.bw === 84, 'the app lost data or took old values: ' + JSON.stringify(a));
+    assert(a.board && a.board.squat, 'a board only the old copy had did not come across');
+    assert(C.errors.length === 0 && A.errors.length === 0, 'page errors: ' + A.errors.concat(C.errors).join('; '));
+    await A.ctx.close(); await C.ctx.close();
+  });
+
+  await test('sync: nothing lands mid-workout or while typing; day boards merge set by set; new week, phases and custom exercises spread', async () => {
+    mockReset();
+    const A = await copyOf(twoWorkouts);
+    await waitFor(() => MOCK.sync && MOCK.sync.data.k.history, 'no shared copy');
+    const B = await copyOf(null);
+    await waitFor(() => L(B.page, 'history', []).then(h => h.length === 2), 'the website did not get the workouts');
+    // B is mid-workout when A changes something
+    await tab(B.page, 'Workout');
+    await openDay(B.page, 'Core Focus');
+    await B.page.locator('.ex-row').first().click().catch(() => {});
+    await A.page.evaluate(() => sv('bodyweight', 79));
+    await syncIt(A.page);
+    const busy = await B.page.evaluate(() => syncNow('poll'));
+    assert(busy.skipped === 'busy' && await L(B.page, 'bodyweight', 0) === 84, 'a change landed mid-workout');
+    await back(B.page);
+    await waitFor(() => L(B.page, 'bodyweight', 0).then(v => v === 79), 'the change did not land after the workout screen closed');
+    // Typing holds it too, and it lands when the field is left
+    await tab(B.page, 'Settings');
+    await B.page.locator('input').first().focus();
+    await A.page.evaluate(() => sv('weightGoal', 77));
+    await syncIt(A.page);
+    assert(await B.page.evaluate(() => syncNow('poll')).then(x => x.skipped === 'busy'), 'a change landed while typing');
+    await B.page.evaluate(() => document.activeElement.blur());
+    await waitFor(() => L(B.page, 'weightGoal', 0).then(v => v === 77), 'the change did not land after typing', 8000);
+    // Day boards: each copy logs a different exercise on the same day board offline — both are kept
+    MOCK.offline = true;
+    await A.page.evaluate(() => sv('dayLog_FullBodyB_p2', { ...ld('dayLog_FullBodyB_p2', {}), squat: [{ w: '70', r: '8', done: true, at: '2026-12-13' }] }));
+    await B.page.evaluate(() => sv('dayLog_FullBodyB_p2', { ...ld('dayLog_FullBodyB_p2', {}), rdl: [{ w: '60', r: '10', done: true, at: '2026-12-13' }] }));
+    MOCK.offline = false;
+    await syncIt(A.page); await syncIt(B.page); await syncIt(A.page);
+    for (const c of [A, B]) { const b = await L(c.page, 'dayLog_FullBodyB_p2', {}); assert(b.squat && b.rdl, 'a set was lost merging day boards: ' + JSON.stringify(b)); }
+    // New week on B clears the boards and week on A too
+    await tab(B.page, 'Workout');
+    B.page.once('dialog', dlg => dlg.accept());
+    await B.page.locator('button', { hasText: 'New Week' }).click();
+    await B.page.waitForSelector('.tabs');
+    await syncIt(B.page); await syncIt(A.page);
+    const aw = await A.page.evaluate(() => ({ board: ld('dayLog_FullBodyB_p2', {}), wd: ld('weekDone', {}) }));
+    assert(!aw.board.squat && !aw.board.rdl && Object.keys(aw.wd).length === 0, 'new week did not clear the other copy: ' + JSON.stringify(aw));
+    // A custom exercise added on B shows up on A straight away (in the exercise list too); deleting it on A removes it from B
+    await B.page.evaluate(() => sv('customExercises', [...ld('customExercises', []), { id: 'custom_1765600000000', n: 'Sled Push', m: 'Quads', t: 'w', eq: 'Sled', tags: ['k'], note: '', custom: true }]));
+    await syncIt(B.page); await syncIt(A.page);
+    assert(await A.page.evaluate(() => !!exMap.custom_1765600000000 && ld('customExercises', []).length === 1), 'custom exercise missing on the other copy');
+    await A.page.evaluate(() => { syncForget('customExercises', 'custom_1765600000000'); sv('customExercises', []); });
+    await syncIt(A.page); await syncIt(B.page);
+    assert((await L(B.page, 'customExercises', [])).length === 0, 'deleted custom exercise is still on the other copy');
+    assert(A.errors.length === 0 && B.errors.length === 0, 'page errors: ' + A.errors.concat(B.errors).join('; '));
+    await A.ctx.close(); await B.ctx.close();
+  });
+
+  await test('sync: restoring a backup brings its workouts back on every copy and keeps newer synced ones (undo too); sync bookkeeping stays out of backups', async () => {
+    mockReset();
+    const A = await copyOf(twoWorkouts);
+    await waitFor(() => MOCK.sync && MOCK.sync.data.k.history, 'no shared copy');
+    const B = await copyOf(null);
+    await waitFor(() => L(B.page, 'history', []).then(h => h.length === 2), 'the website did not get the workouts');
+    const backup = await A.page.evaluate(() => backupJSON());
+    assert(!/ic17__sync/.test(backup), 'sync bookkeeping is in the backup');
+    // B deletes a workout; A follows
+    await B.page.evaluate(() => { const h = ld('history', []); syncForgetEntry('history', h[1]); sv('history', [h[0]]); });
+    await syncIt(B.page); await syncIt(A.page);
+    assert((await L(A.page, 'history', [])).length === 1, 'deletion did not reach the app');
+    // A logs a newer workout and syncs it; B hasn't seen it yet, so the cloud is the only other place it is
+    await A.page.evaluate(() => { const h = ld('history', []); h.unshift({ id: newId('h'), day: 'Plyo Session', phase: 2, date: '2026-12-13', start: '2026-12-13T06:00:00.000Z', duration: 1800, volume: 0, pct: 100 }); sv('history', h); });
+    await syncIt(A.page);
+    assert(MOCK.sync.data.k.history.v.length === 2, 'the new workout was not shared');
+    // A restores the backup from before both: the deleted workout comes back everywhere, and the newer one stays
+    let msg = '';
+    A.page.once('dialog', dlg => { msg = dlg.message(); dlg.accept(); });
+    await A.page.evaluate((t) => restoreBackupText(t, () => {}), backup);
+    assert(/Sync is on/.test(msg) && /Ones already synced stay/.test(msg), 'restore did not explain sync: ' + msg);
+    await A.page.waitForTimeout(1300);
+    await A.page.waitForSelector('.tabs');
+    await syncIt(A.page);
+    const ch = MOCK.sync.data.k.history.v.map(x => x.day);
+    assert(ch.length === 3 && ch.includes('Plyo Session') && ch.includes('Full Body A'), 'the restore dropped a synced workout from the cloud: ' + JSON.stringify(ch));
+    await syncIt(B.page);
+    for (const c of [A, B]) {
+      const h = (await L(c.page, 'history', [])).map(x => x.day);
+      assert(h.length === 3 && h.includes('Plyo Session') && h.includes('Full Body A'), 'workouts after the restore: ' + JSON.stringify(h));
+    }
+    assert(await A.page.evaluate(() => !syncState().mergeReq), 'the forced merge stayed on after it ran');
+    // Undoing the restore: the workouts it brought back stay (on the cloud too)
+    msg = '';
+    await tab(A.page, 'Settings');
+    A.page.once('dialog', dlg => { msg = dlg.message(); dlg.accept(); });
+    await A.page.evaluate(() => undoLastRestore(() => {}));
+    assert(/Workouts the restore brought back stay/.test(msg), 'undo did not explain sync: ' + msg);
+    await A.page.waitForTimeout(1300);
+    await A.page.waitForSelector('.tabs');
+    await syncIt(A.page);
+    assert(MOCK.sync.data.k.history.v.length === 3 && (await L(A.page, 'history', [])).length === 3, 'undoing the restore dropped a workout');
+    assert(A.errors.length === 0 && B.errors.length === 0, 'page errors: ' + A.errors.concat(B.errors).join('; '));
+    await A.ctx.close(); await B.ctx.close();
+  });
+
+  await test('sync: a signed-in copy still opens offline and catches up later; limits and newer versions are explained', async () => {
+    mockReset();
+    const A = await copyOf(twoWorkouts);
+    await waitFor(() => MOCK.sync && MOCK.sync.data.k.history, 'no shared copy');
+    MOCK.offline = true;
+    await A.page.reload({ waitUntil: 'load' });
+    await A.page.waitForSelector('.tabs');
+    await A.page.evaluate(() => sv('bodyweight', 83.4));
+    await tab(A.page, 'Settings');
+    await waitFor(() => A.page.evaluate(() => syncState().offline === true), 'offline not noted');
+    MOCK.offline = false;
+    await A.page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await waitFor(() => MOCK.sync.data.k.bodyweight.v === 83.4, 'did not catch up when signal returned');
+    MOCK.syncLimit = true;
+    await A.page.evaluate(() => sv('bodyweight', 83.1));
+    await A.page.evaluate(() => syncNow('manual').catch(() => {}));
+    await A.page.waitForSelector('.sync-err:has-text("Sync paused")');
+    assert(await A.page.evaluate(() => syncNow('poll')).then(r => r.skipped === 'paused'), 'kept retrying while paused');
+    MOCK.syncLimit = false;
+    await syncIt(A.page);
+    assert(MOCK.sync.data.k.bodyweight.v === 83.1, 'Sync Now did not resume');
+    MOCK.sync = Object.assign({}, MOCK.sync, { rev: MOCK.sync.rev + 1, data: Object.assign({}, MOCK.sync.data, { v: 2 }) });
+    const before = await A.page.evaluate(() => canon(syncLocal(0).k));
+    await A.page.evaluate(() => syncNow('manual').catch(() => {}));
+    await A.page.waitForSelector('.sync-err:has-text("update this one")');
+    assert(await A.page.evaluate(() => canon(syncLocal(0).k)) === before, 'data changed while refusing a newer format');
+    assert(A.errors.length === 0, 'page errors: ' + A.errors.join('; '));
+    await A.ctx.close();
+  });
+
+  await test('sync: merging never loses an entry, is the same whichever copy merges, and merging again changes nothing (randomised)', async () => {
+    const { ctx, page, errors } = await fresh(null);
+    const bad = await page.evaluate(() => {
+      let seed = 7; const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+      const pick = (a) => a[Math.floor(rnd() * a.length)];
+      const problems = [];
+      for (let round = 0; round < 400 && problems.length < 5; round++) {
+        // a shared starting point, then each copy adds, edits and deletes on its own
+        const baseH = [...Array(Math.floor(rnd() * 6))].map((_, i) => ({ id: 'h' + i, date: '2026-12-0' + (1 + i), day: 'D' + i }));
+        const copy = (who) => {
+          const h = baseH.map(e => ({ ...e })); const del = {}; const ex = { sq: [{ d: '2026-12-01', s: [{ r: '5' }] }] };
+          const n = Math.floor(rnd() * 4);
+          for (let j = 0; j < n; j++) {
+            const op = rnd();
+            if (op < 0.4) h.unshift({ id: who + round + '-' + j, date: '2026-12-1' + Math.floor(rnd() * 9), day: 'N' });
+            else if (op < 0.65 && h.length) { const i = Math.floor(rnd() * h.length); del[h[i].id] = 1000 + Math.floor(rnd() * 50); h.splice(i, 1); }
+            else if (op < 0.85 && h.length) { const i = Math.floor(rnd() * h.length); h[i] = { ...h[i], kneeNext: Math.floor(rnd() * 5), mt: 1000 + Math.floor(rnd() * 50) }; }
+            else ex.sq.push({ d: '2026-12-1' + Math.floor(rnd() * 9), s: [{ r: String(Math.floor(rnd() * 12)) }], mt: 1000 + Math.floor(rnd() * 50) });
+          }
+          return { v: 1, k: { history: { t: 1000 + Math.floor(rnd() * 50), v: h }, exLog: { t: 1000, v: ex }, phase: { t: 1000 + Math.floor(rnd() * 50), v: pick([1, 2, 3]) },
+            proteinLog: { t: 1000 + Math.floor(rnd() * 50), v: { ['2026-12-1' + Math.floor(rnd() * 3)]: Math.floor(rnd() * 200) } } }, del: { history: del } };
+        };
+        const A = copy('a'), B = copy('b');
+        const M1 = syncMerge(A, B, {}, false), M2 = syncMerge(B, A, {}, false);
+        if (canon(M1) !== canon(M2)) problems.push('order matters in round ' + round);
+        if (canon(syncMerge(M1, M1, {}, false)) !== canon(M1)) problems.push('not idempotent in round ' + round);
+        if (canon(syncMerge(M1, B, {}, false)) !== canon(M1)) problems.push('merging an older copy again changed it in round ' + round);
+        const ids = new Set(M1.k.history.v.map(e => e.id));
+        const deadAt = M1.del.history || {};
+        [...A.k.history.v, ...B.k.history.v].forEach(e => {
+          const t = deadAt[e.id];
+          const shouldStay = !(t != null && t >= (e.mt || 0));
+          if (shouldStay && !ids.has(e.id)) problems.push('lost ' + e.id + ' in round ' + round);
+          if (!shouldStay && ids.has(e.id)) problems.push('deleted ' + e.id + ' came back in round ' + round);
+        });
+        const days = new Set(M1.k.exLog.v.sq.map(x => x.d));
+        [...A.k.exLog.v.sq, ...B.k.exLog.v.sq].forEach(x => { if (!days.has(x.d)) problems.push('lost exLog day ' + x.d + ' in round ' + round); });
+        const pm = M1.k.proteinLog.v;
+        [A, B].forEach(c => Object.keys(c.k.proteinLog.v).forEach(d => { if (!(d in pm)) problems.push('lost protein day ' + d + ' in round ' + round); }));
+      }
+      return problems;
+    });
+    assert(bad.length === 0, bad.join('; '));
     assert(errors.length === 0, 'page errors: ' + errors.join('; '));
     await ctx.close();
   });

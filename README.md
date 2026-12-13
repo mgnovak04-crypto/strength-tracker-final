@@ -6,7 +6,7 @@ Knee-safe, full-body strength, fat-loss and rehab tracker. Runs as an installabl
 Open the site in **Safari** → **Share** → **Add to Home Screen**, then **open the new icon once while you have signal**. After that first launch it opens full-screen with its own icon and works with no signal.
 
 ### Moving your data from an older copy
-A Home Screen app keeps its **own** storage, separate from Safari and from any other icon, so a new icon starts empty. Move your data like this:
+A Home Screen app keeps its **own** storage, separate from Safari and from any other icon, so a new icon starts empty. The easy way: sign in to the cloud on both (see [Sync](#sync-between-the-website-and-the-home-screen-app)), and the new icon fetches everything. Without the cloud:
 1. Open the app **where your data is now** (the old icon or the Safari tab) while online, so it updates.
 2. **Settings → Copy Backup**, and paste it into Notes. You can also use **Export Backup → Save to Files** as a second copy.
 3. Add the new icon (above), open it, and tap **Paste Backup** on the welcome card (or **Settings → Paste Backup**) → **Restore**. Check your workouts are there.
@@ -21,6 +21,24 @@ A Home Screen app keeps its **own** storage, separate from Safari and from any o
 - Sign-in tokens stay on the phone: they are never exported, uploaded or restored.
 - BudgetVault's **Delete account** deletes the shared account, and with it these cloud backups. The data on your phone is not affected.
 
+## Sync between the website and the Home Screen app
+Sign in under **Settings → Cloud Backup** on each copy: the Safari website, the Home Screen icon, or another phone, all with the same account. From then on they keep each other up to date by themselves. That covers workouts, runs, weigh-ins, ankle tests, knee check-ins, the week's board, settings, custom exercises and what the coach has learned, and deletions too. **Settings → Cloud Backup** shows when it last synced.
+
+- **When:** a copy syncs when it opens or comes back to the front, a few seconds after a change, when you leave it, every minute while it is open, and when you tap **Sync Now**.
+- **Offline:** everything is saved on the phone first. Anything you log with no signal syncs when you have signal again.
+- **Nothing lands mid-workout:** changes from the other copy wait while a workout is open or while you're typing. They arrive when you close the workout, and the screens reload.
+- **Nothing is lost when both copies changed:** lists are merged entry by entry, and a day's board set by set. For a single setting, the most recent change wins. Something only goes away everywhere when you delete it.
+- **First sync:** before its first merge, a copy that has workouts makes a cloud backup of its own data, so you can always go back with **Restore From Cloud**. A copy that hasn't been used for a while doesn't overwrite newer settings or this week's board.
+- **Things deleted before sync** can come back once when two copies first merge, because the other copy still had them. Delete them again and the deletion spreads.
+- **Restoring a backup** while signed in brings its workouts back on every copy, even ones deleted since, and its settings replace the current ones everywhere. Newer workouts that already synced stay.
+- **Kept per device:** sign-in, keep-screen-awake, the rest beep and the Garmin status.
+- **Different versions:** if a later update changes how sync stores data, a copy still on the older version stops syncing and asks to be updated (close it and reopen it with signal).
+
+How it works:
+- `public.ironclad_sync` keeps one row per account: the merged data (JSON) and a revision number. Row-level security means only your own account can read or change it.
+- A copy only writes over the revision it last read. If another copy wrote first, it reads that copy's change, merges and tries again. The server stamps the revision itself, caps the row at 5 MB and allows 300 changes an hour.
+- On the phone, `ic17__sync*` keys hold the bookkeeping: when each item last changed, deletions, the last agreed copy (for three-way merges) and items from newer versions. They are never exported, backed up or restored.
+
 ## Garmin recovery
 **Settings → Garmin Recovery** (needs Cloud Backup sign-in) brings last night's sleep, HRV and resting heart rate into **Readiness**, through a free [intervals.icu](https://intervals.icu) account:
 1. Sign up at intervals.icu and connect Garmin (Settings → Connections), with wellness data on.
@@ -28,7 +46,7 @@ A Home Screen app keeps its **own** storage, separate from Safari and from any o
 3. Paste them into the app and tap **Connect Garmin**.
 
 - The `ironclad-garmin` Edge Function (`supabase/functions/ironclad-garmin/`) checks the key with intervals.icu once, then keeps it in `public.ironclad_garmin_links`. That table has row-level security with no client policies, so no phone or user token can read it; only the function can, with the project's secret key. The key is never stored on the phone or in backups.
-- The app syncs when it opens, at most every 4 hours, or with **Sync Now**. It keeps six weeks of nights in `ic17_wellness`, which is part of backups.
+- The app syncs when it opens, at most every 4 hours, or with **Update Garmin Data**. It keeps six weeks of nights in `ic17_wellness`, which is part of backups.
 - Readiness compares last night with your own previous four weeks. Under 6.5 h of sleep, HRV 10%+ below your normal, or resting HR 4+ bpm above it each lower the score, by at most 30 in total. A night that hasn't synced yet is shown but not scored.
 - Deploy the function with `verify_jwt = false`: it checks the caller's Supabase session itself, which works with both the legacy and the new API keys.
 
@@ -48,6 +66,7 @@ The app learns from every logged set (each exercise keeps its last 12 sessions):
 npm install            # React (vendored into vendor/) + Babel (used by the build)
 npm run build          # src/index.html -> index.html + sw.js
 npm test               # build + Edge Function unit tests + end-to-end tests (needs Playwright; set CHROME_PATH if needed)
+ONLY=sync npm test     # just the end-to-end tests whose name contains "sync"
 npm run assets         # re-render icons/ and splash/ from icons/icon.svg
 ```
 
@@ -60,6 +79,6 @@ npm run assets         # re-render icons/ and splash/ from icons/icon.svg
 | `manifest.webmanifest`, `icons/`, `splash/` | Home-screen install metadata, icon and launch screens |
 | `set-password.html` | Where the "Set or Reset Password" email lands: brings in the newest app, then opens it with the email's one-off sign-in |
 | `supabase/functions/ironclad-garmin/` | Edge Function: Garmin wellness from intervals.icu (key kept server-side) |
-| `tests/e2e.js` | End-to-end tests (install assets, offline, full-body coverage, sessions, backups, coach, cloud backup and password setup, and Garmin against a mock Supabase) |
+| `tests/e2e.js` | End-to-end tests (install assets, offline, full-body coverage, sessions, backups, coach, cloud backup and password setup, Garmin, and two-way sync between two copies, against a mock Supabase) |
 | `tests/garmin-function.js` | Unit tests for the Edge Function against a fake intervals.icu, Auth and PostgREST |
 | `tools/` | Asset renderer and the iPhone screen-size list |

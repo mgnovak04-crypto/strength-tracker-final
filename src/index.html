@@ -174,9 +174,13 @@ const{useState,useEffect,useRef,useCallback}=React;
 
 // === UTILITIES ===
 const P='ic17_';
+// Two-way sync (further down) hooks in here to note when each item changes
+let storeHook=null;
 const ld=(k,d)=>{try{const v=localStorage.getItem(P+k);return v?JSON.parse(v):d}catch{return d}};
-const sv=(k,v)=>localStorage.setItem(P+k,JSON.stringify(v));
-const rm=(k)=>localStorage.removeItem(P+k);
+const sv=(k,v)=>{const key=P+k,s=JSON.stringify(v);const old=storeHook?localStorage.getItem(key):null;localStorage.setItem(key,s);if(storeHook&&old!==s)storeHook(k,old,s)};
+const rm=(k)=>{const key=P+k;const old=storeHook?localStorage.getItem(key):null;localStorage.removeItem(key);if(storeHook&&old!==null)storeHook(k,old,null)};
+// Ids for new list entries (workouts, runs, weigh-ins…): sortable by time, unique across devices
+const newId=(p)=>p+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 const vb=()=>{try{navigator.vibrate?.(10)}catch{}};
 const fmtDate=(d)=>new Date(d).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'});
 const fmtTime=(s)=>{const m=Math.floor(s/60);const sec=s%60;return `${m}:${sec.toString().padStart(2,'0')}`};
@@ -336,8 +340,9 @@ const recordExSession=(eid,sets)=>{
     const d0=today();
     const s=(sets||[]).filter(x=>x&&x.done&&x.at===d0).map(cleanSet).filter(x=>x.r||x.w||x.b);
     const last=arr[arr.length-1],d=d0;
-    if(last&&last.d===d){if(s.length)last.s=s;else arr.pop()}
-    else if(s.length)arr.push({d,s});
+    // mt: when this session last changed (sync keeps the newest); un-logging every set deletes it everywhere
+    if(last&&last.d===d){if(s.length){last.s=s;last.mt=Date.now()}else{arr.pop();syncForget('exLog',eid+'|'+d)}}
+    else if(s.length)arr.push({d,s,mt:Date.now()});
     if(arr.length)log[eid]=arr.slice(-EX_LOG_MAX);else delete log[eid];
     sv('exLog',log);
   }catch(e){}
@@ -1340,6 +1345,8 @@ const DayView=({day,phase,onBack})=>{
   const coachCtx={...coachBase,kneeToday:kneePre};
 
   useEffect(()=>{if(!timer.running)timer.start()},[]);
+  // No sync changes land mid-workout (this screen holds the board in memory); sync as soon as it closes
+  useEffect(()=>{syncHold++;return()=>{syncHold--;syncSoon('workout',500)}},[]);
   useEffect(()=>{
     if(!ld('keepAwake',true)||!navigator.wakeLock)return;
     let dead=false;const locks=[];
@@ -1456,7 +1463,7 @@ const DayView=({day,phase,onBack})=>{
     });
     const doneMap={};allExercises.forEach(ex=>{const id=getEid(ex.eid);const n=Math.min(planned(ex),doneOf(ex));if(n)doneMap[id]=(doneMap[id]||0)+n});
     const started=timer.startedAt();
-    const record={day:day.name,phase,trainPhase:ld('phase',1),len:ld('sessionLen','m45'),date:today(),duration:timer.elapsed,pain,rpe,notes,pct,exercises:exDone,
+    const record={id:newId('h'),day:day.name,phase,trainPhase:ld('phase',1),len:ld('sessionLen','m45'),date:today(),duration:timer.elapsed,pain,rpe,notes,pct,exercises:exDone,
       totalExercises:allExercises.length,volume:totalVolume,calories:kcal,newPRs,kneePre,calfPre,doneSets:doneMap,
       estMin:estDayMinutes(day),start:started?new Date(started).toISOString():null};
     timer.clear();
@@ -1899,7 +1906,7 @@ const TodayCard=({days,weekDone,phase,onOpenDay})=>{
   const[kneeMsg,setKneeMsg]=useState(null);
   const answerKnee=(v)=>{
     const h=ld('history',[]);const i=h.indexOf(kneeSessionOn(h,kneeAsk.date));
-    if(i>=0){h[i]={...h[i],kneeNext:v};sv('history',h);setTimeout(()=>{cloudBackup('daily').catch(()=>{})},0)}
+    if(i>=0){h[i]={...h[i],kneeNext:v,mt:Date.now()};sv('history',h);setTimeout(()=>{cloudBackup('daily').catch(()=>{})},0)}
     setKneeAsk(null);
     setKneeMsg(v>2?'Noted — knee-loading lifts hold their load next session (pain rule). If it stays above 2/5, check in with your physio.':'Within the pain rule — the coach keeps progressing as planned.');
   };
@@ -2177,7 +2184,7 @@ const RunningLog=({showToast})=>{
     if(!d||d<=0)return;
     const cal=estRunCal(d,bw);
     const pace=m>0?Math.round(m/d*100)/100:0;
-    const entry={date:today(),dist:d,dur:m||0,pace,type:runType,cal};
+    const entry={id:newId('r'),date:today(),dist:d,dur:m||0,pace,type:runType,cal};
     const log=[entry,...runs];
     sv('runLog',log);setRuns(log);
     setDist('');setDur('');setRunType('easy');
@@ -2186,6 +2193,7 @@ const RunningLog=({showToast})=>{
 
   const deleteRun=(i)=>{
     if(!confirm('Delete this run?'))return;
+    syncForgetEntry('runLog',runs[i]); // deleted on your other copies too
     const log=[...runs];log.splice(i,1);sv('runLog',log);setRuns(log);
   };
 
@@ -2285,7 +2293,7 @@ const DorsiflexionTracker=({showToast})=>{
   const saveDf=()=>{
     const l=parseFloat(leftCm);const r=parseFloat(rightCm);
     if(!l&&!r)return;
-    const entry={date:today(),left:l||0,right:r||0};
+    const entry={id:newId('d'),date:today(),left:l||0,right:r||0};
     const updated=[entry,...dfLog];
     sv('dorsiflex',updated);
     setLeftCm('');setRightCm('');
@@ -2410,7 +2418,7 @@ const ProgressTab=({showToast})=>{
     }
   });
 
-  const deleteHist=(idx)=>{const h=[...history];h.splice(idx,1);sv('history',h);window.location.reload()};
+  const deleteHist=(idx)=>{syncForgetEntry('history',history[idx]);const h=[...history];h.splice(idx,1);sv('history',h);window.location.reload()};
 
   const weekWorkoutKcal=recentHist.reduce((a,h)=>a+(h.calories||0),0);
   const weekRunsP=runLog.filter(r=>(new Date()-new Date(r.date))/86400000<7);
@@ -2855,6 +2863,7 @@ const LibraryCard=({ex})=>{
   const typeLabel=ex.t==='w'?'Weighted':(ex.t==='d'||ex.t==='c')?'Timed':'Bodyweight';
   const delCustom=()=>{
     if(!confirm('Delete "'+ex.n+'" from your exercises?'))return;
+    syncForget('customExercises',ex.id);
     sv('customExercises',ld('customExercises',[]).filter(c=>c.id!==ex.id));
     const sw=ld('swaps',{});Object.keys(sw).forEach(k=>{if(sw[k]===ex.id)delete sw[k]});sv('swaps',sw); // workouts go back to the original exercise
     window.location.reload();
@@ -3000,6 +3009,8 @@ const CLOUD_SESSION='ic17_cloudSession'; // cloud sign-in tokens
 const CLOUD_STATE='ic17_cloudState';     // cloud backup status
 const GARMIN_STATE='ic17_garminState';   // Garmin link status (the intervals.icu key itself never comes to the phone)
 const BACKUP_SKIP=['ic17_appVersion','ic17_updatedFrom','ic17_persisted','ic17_lastBackup','ic17_firstRunDismissed',PRE_RESTORE,CLOUD_SESSION,CLOUD_STATE,GARMIN_STATE,'ic17_sessionClock'];
+// What goes in a backup: IronClad's data, minus device-only items and the app's own bookkeeping (ic17__…, e.g. sync)
+const backupKey=(k)=>typeof k==='string'&&k.startsWith(P)&&!k.startsWith(P+'_')&&!BACKUP_SKIP.includes(k);
 const historySummary=(json)=>{
   try{const h=JSON.parse(json||'[]');if(!Array.isArray(h))return{n:0,latest:null};
     return{n:h.length,latest:h.map(x=>x&&x.date).filter(Boolean).sort().pop()||null}}
@@ -3007,7 +3018,7 @@ const historySummary=(json)=>{
 };
 const backupData=()=>{
   const data={};
-  Object.keys(localStorage).filter(k=>k.startsWith(P)&&!BACKUP_SKIP.includes(k)).forEach(k=>{data[k]=localStorage.getItem(k)});
+  Object.keys(localStorage).filter(backupKey).forEach(k=>{data[k]=localStorage.getItem(k)});
   const s=historySummary(data[P+'history']);
   data._meta={app:'IronClad Pro',version:'__VERSION__',exportedAt:new Date().toISOString(),workouts:s.n,latest:s.latest};
   return data;
@@ -3046,20 +3057,22 @@ const restoreBackupText=(text,showToast)=>{
   if(typeof data[P+'exHistory']==='string'&&typeof data[P+'exLog']!=='string'){
     try{const seeded=seedExLog(JSON.parse(data[P+'exHistory']),JSON.parse(data[P+'history']||'[]'));if(Object.keys(seeded).length)data[P+'exLog']=JSON.stringify(seeded)}catch(e){}
   }
-  const keys=Object.keys(data).filter(k=>k.startsWith(P)&&!BACKUP_SKIP.includes(k)&&typeof data[k]==='string');
+  const keys=Object.keys(data).filter(k=>backupKey(k)&&typeof data[k]==='string');
   if(!keys.length){showToast('Import failed — no IronClad data found');return false}
   for(const k of keys){const prob=backupValueProblem(k,data[k]);if(prob){showToast('Import failed — "'+k.slice(P.length)+'" '+prob+'. Nothing was changed.');return false}}
   const b=historySummary(data[P+'history']),d=historySummary(localStorage.getItem(P+'history'));
   const newerHere=d.latest&&(!b.latest||d.latest>b.latest);
+  const synced=!!cloudSession();
   const msg='Restore this backup?\n\nBackup: '+b.n+' workout'+(b.n===1?'':'s')+(b.latest?' (latest '+fmtDate(b.latest)+')':'')
     +'\nThis phone: '+d.n+' workout'+(d.n===1?'':'s')+(d.latest?' (latest '+fmtDate(d.latest)+')':'')
-    +(newerHere?'\n\nWARNING: this phone has NEWER workouts than the backup. They will be replaced.':'')
-    +'\n\nItems in the backup overwrite the same items here; anything else is kept. You can undo this in Settings.';
+    +(newerHere?(synced?'\n\nThis phone has NEWER workouts than the backup. Ones already synced stay; any not synced yet are replaced.':'\n\nWARNING: this phone has NEWER workouts than the backup. They will be replaced.'):'')
+    +(synced?'\n\nSync is on: the backup\'s workouts come back on all your copies (even ones deleted since), its settings replace the current ones everywhere, and nothing else is removed. You can undo the settings part in Settings.'
+      :'\n\nItems in the backup overwrite the same items here; anything else is kept. You can undo this in Settings.');
   if(!confirm(msg))return false;
   const prev={};keys.forEach(k=>{prev[k]=localStorage.getItem(k)});
   try{localStorage.setItem(PRE_RESTORE,JSON.stringify({at:new Date().toISOString(),prev}))}
   catch(e){showToast('Restore stopped — not enough space to keep an undo copy. Nothing was changed.');return false}
-  try{keys.forEach(k=>localStorage.setItem(k,normalizeBackupValue(k,data[k])))}
+  try{keys.forEach(k=>localStorage.setItem(k,normalizeBackupValue(k,data[k])));syncRestored(keys.map(k=>k.slice(P.length)))}
   catch(e){
     // Roll back: drop keys that didn't exist before (frees space), then put the old values back
     keys.forEach(k=>{if(prev[k]===null){try{localStorage.removeItem(k)}catch(x){}}});
@@ -3076,8 +3089,9 @@ const hasRestoreSnapshot=()=>{try{return !!localStorage.getItem(PRE_RESTORE)}cat
 const undoLastRestore=(showToast)=>{
   let snap=null;try{snap=JSON.parse(localStorage.getItem(PRE_RESTORE)||'null')}catch(e){}
   if(!snap||!snap.prev){showToast('Nothing to undo');return}
-  if(!confirm('Undo the last restore and put back the data you had before it?'))return;
+  if(!confirm('Undo the last restore and put back the data you had before it?'+(cloudSession()?'\n\nSync is on: settings go back on all your copies. Workouts the restore brought back stay — delete any you don\'t want.':'')))return;
   Object.entries(snap.prev).forEach(([k,v])=>{try{v===null?localStorage.removeItem(k):localStorage.setItem(k,v)}catch(e){}});
+  syncRestored(Object.keys(snap.prev).filter(backupKey).map(k=>k.slice(P.length)));
   try{localStorage.removeItem(PRE_RESTORE)}catch(e){}
   showToast('Restore undone — reloading...');
   setTimeout(()=>window.location.reload(),900);
@@ -3203,7 +3217,7 @@ const cloudApi=async(path,opts={})=>{
 };
 const cloudSignOut=async()=>{
   const s=cloudSession();
-  cloudPut(CLOUD_SESSION,null);cloudPut(GARMIN_STATE,null);
+  cloudPut(CLOUD_SESSION,null);cloudPut(GARMIN_STATE,null);syncReset();
   setCloudState({hash:null,at:null,pending:false,error:null,tried:0});
   // scope=local: only this phone signs out — the other apps on the same account stay signed in
   if(s){try{await cloudRaw('/auth/v1/logout?scope=local',{method:'POST',headers:{Authorization:'Bearer '+s.access}})}catch(e){}}
@@ -3335,7 +3349,7 @@ const garminResult=(r)=>{
   return {linked:true,n};
 };
 // Background sync: on open / back to the front, at most every 4 hours (10 minutes after a failed try).
-// force (Sync Now, or finding out whether this account is linked) skips the waits.
+// force (Update Garmin Data, or finding out whether this account is linked) skips the waits.
 let garminBusy=null;
 const garminSync=(force)=>{
   if(garminBusy)return garminBusy;
@@ -3354,6 +3368,369 @@ const garminSync=(force)=>{
 const garminLink=(athleteId,apiKey)=>garminCall('link',{athleteId,apiKey}).then(garminResult);
 const garminUnlink=()=>garminCall('unlink').then(r=>{setGarminState({linked:false,athlete:'',lastSync:null,error:null});return r});
 
+// === TWO-WAY SYNC ===
+// iOS keeps the website and the Home Screen app in separate storage, so every copy signed in to the cloud
+// shares one merged copy of the data (ironclad_sync: one row per account; rev goes up on every write and a
+// copy only writes over the rev it read, so two copies can't overwrite each other). A copy syncs when it
+// opens, comes back to the front, gets signal back, every minute while open, and a few seconds after a
+// change. Everything is saved on the device first, so the app works offline and catches up later.
+// Merging can't lose a workout:
+// - lists (workouts, runs, weigh-ins, ankle tests, custom exercises) are joined entry by entry; an entry
+//   only goes away when it was deleted on purpose, and that deletion is shared
+// - per-exercise logs and 1RM trends are joined by day, records keep the best lift, Garmin nights by date
+// - day boards, swaps, protein and the like merge field by field against what the copies last agreed,
+//   so a change made on each side is kept
+// - single settings take the newest change
+// Changes from another copy are only put in place when nothing is half-way (no workout screen open, not
+// typing), then the screens reload their data. Before a copy's first merge, its data is backed up.
+const SYNC_META=P+'_sync';     // where this copy is: {uid, rev, hash, at, err, dev, mergeReq (restored since)}
+const SYNC_T=P+'_syncT';       // when each item last changed on this copy
+const SYNC_DEL=P+'_syncDel';   // deliberate deletions {list: {id: when}}, shared with the other copies
+const SYNC_BASE=P+'_syncBase'; // field-merged items as the copies last agreed them
+const SYNC_PASS=P+'_syncPass'; // items only a newer version understands: kept as they are and passed on
+// Kept per device: install and version notes, sign-ins, this device's own preferences and clocks
+const SYNC_LOCAL=['appVersion','updatedFrom','persisted','lastBackup','firstRunDismissed','migrated','cloudSession','cloudState','garminState','sessionClock','keepAwake','restBeep'];
+const syncedName=(n)=>typeof n==='string'&&n.length>0&&n.charAt(0)!=='_'&&!SYNC_LOCAL.includes(n);
+const isRec=(v)=>!!v&&typeof v==='object'&&!Array.isArray(v);
+// JSON with sorted keys: the same data gives the same text on every device
+const canon=(v)=>Array.isArray(v)?'['+v.map(canon).join(',')+']':isRec(v)?'{'+Object.keys(v).filter(k=>v[k]!==undefined).sort().map(k=>JSON.stringify(k)+':'+canon(v[k])).join(',')+'}':v===undefined?'null':JSON.stringify(v);
+const scmp=(a,b)=>{a=a==null?'':String(a);b=b==null?'':String(b);return a<b?-1:a>b?1:0};
+const hash53=(str)=>{
+  let h1=0xdeadbeef,h2=0x41c6ce57;
+  for(let i=0;i<str.length;i++){const c=str.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677)}
+  h1=Math.imul(h1^(h1>>>16),2246822507);h1^=Math.imul(h2^(h2>>>13),3266489909);
+  h2=Math.imul(h2^(h2>>>16),2246822507);h2^=Math.imul(h1^(h1>>>13),3266489909);
+  return (4294967296*(2097151&h2)+(h1>>>0)).toString(36);
+};
+// Lists joined entry by entry. An entry saved before ids existed gets one from what never changes about it,
+// so the same workout gets the same id on every device. The sort keeps the order each screen expects.
+const SYNC_LISTS={
+  history:{id:['date','day','start','duration','volume','phase','len'],sort:(x,y)=>scmp(y.date,x.date)||scmp(y.start,x.start)||scmp(y.id,x.id)},
+  runLog:{id:['date','dist','dur','type','cal'],sort:(x,y)=>scmp(y.date,x.date)||scmp(y.id,x.id)},
+  weightLog:{id:['date','kg'],sort:(x,y)=>scmp(x.date,y.date)||scmp(x.id,y.id)},
+  dorsiflex:{id:['date','left','right'],sort:(x,y)=>scmp(y.date,x.date)||scmp(y.id,x.id)},
+  customExercises:{id:['n','m','t'],sort:(x,y)=>scmp(x.id,y.id)},
+};
+let syncWrites=0; // goes up with every change on this copy: a sync that sees it move starts over
+const syncIds=(name,arr,dead)=>{
+  if(!Array.isArray(arr)||!arr.some(e=>isRec(e)&&e.id==null))return null;
+  const used=new Set(Object.keys(isRec(dead)?dead:{}));
+  arr.forEach(e=>{if(isRec(e)&&e.id!=null)used.add(String(e.id))});
+  return arr.map(e=>{
+    if(!isRec(e)||e.id!=null)return e;
+    const stem=name.charAt(0)+hash53(JSON.stringify(SYNC_LISTS[name].id.map(f=>e[f]===undefined?null:e[f])));
+    let n=0;while(used.has(stem+'.'+n))n++;
+    used.add(stem+'.'+n);
+    return Object.assign({id:stem+'.'+n},e);
+  });
+};
+const syncNormalize=()=>{
+  const dead=cloudGet(SYNC_DEL)||{};let n=0;
+  Object.keys(SYNC_LISTS).forEach(name=>{
+    try{const out=syncIds(name,ld(name,null),dead[name]);if(out){localStorage.setItem(P+name,JSON.stringify(out));n++}}catch(e){}
+  });
+  if(n)syncWrites++;
+  return n;
+};
+// Deleted on purpose: remembered (and shared) so no copy brings it back
+const syncForget=(list,id)=>{
+  if(id==null)return;
+  try{const d=cloudGet(SYNC_DEL)||{};const m=d[list]=isRec(d[list])?d[list]:{};m[String(id)]=Math.max(Date.now(),+m[String(id)]||0);cloudPut(SYNC_DEL,d)}catch(e){}
+  syncWrites++;syncSoon('change');
+};
+// A screen may still show an entry from before it had an id: find it by its content
+const syncForgetEntry=(list,entry)=>{
+  if(!isRec(entry))return;
+  if(entry.id!=null)return syncForget(list,entry.id);
+  const strip=(e)=>{const o=Object.assign({},e);delete o.id;delete o.mt;return canon(o)};
+  const c=strip(entry);
+  const hit=(ld(list,[])||[]).find(e=>isRec(e)&&e.id!=null&&strip(e)===c);
+  if(hit)syncForget(list,hit.id);
+};
+// A screen creating its empty starting value (an empty day board, a 0/0 check-in) isn't a change worth keeping
+const blankVal=(v)=>v==null||v===''||v===0||v===false||(Array.isArray(v)?v.every(blankVal):isRec(v)&&Object.keys(v).every(k=>blankVal(v[k])));
+storeHook=(k,old,s)=>{
+  if(!syncedName(k))return;
+  if(old===null){let v;try{v=JSON.parse(s)}catch(e){}if((Array.isArray(v)||isRec(v))&&blankVal(v))return}
+  syncWrites++;
+  try{const T=cloudGet(SYNC_T)||{};T[k]=Math.max(Date.now(),(+T[k]||0)+1);cloudPut(SYNC_T,T)}catch(e){}
+  syncSoon('change');
+};
+const syncState=()=>cloudGet(SYNC_META)||{};
+const syncPing=()=>{try{window.dispatchEvent(new Event('ic-sync'))}catch(e){}};
+const setSyncState=(patch)=>{const s=Object.assign(syncState(),patch);cloudPut(SYNC_META,s);syncPing();return s};
+const syncDevice=()=>{
+  const s=syncState();if(s.dev)return s.dev;
+  let app=false;try{app=!!navigator.standalone||matchMedia('(display-mode: standalone)').matches}catch(e){}
+  return setSyncState({dev:(app?'app-':'web-')+Math.random().toString(36).slice(2,8)}).dev;
+};
+// How recent this copy's own data is: on its first sync, values saved before sync existed count as changed then
+// (so a copy that hasn't been used for months doesn't win over the one in daily use)
+const syncActivity=()=>{
+  let best='';
+  const see=(d)=>{if(typeof d==='string'&&/^\d{4}-\d{2}-\d{2}/.test(d)&&d.slice(0,10)>best)best=d.slice(0,10)};
+  ['history','runLog','weightLog','dorsiflex'].forEach(n=>{const a=ld(n,[]);if(Array.isArray(a))a.forEach(e=>see(e&&e.date))});
+  const p=ld('proteinLog',{});if(isRec(p))Object.keys(p).forEach(d=>{if(p[d])see(d)});
+  const t=best?Date.parse(best+'T12:00:00Z'):NaN;
+  return isFinite(t)?Math.max(1,Math.min(t,Date.now())):1;
+};
+// This copy's data as the cloud keeps it: {v:1, k:{name:{t,v} or {t,x:1} when removed}, del}
+const syncLocal=(firstT)=>{
+  const T=cloudGet(SYNC_T)||{},k={},bad={};let fix=false;
+  for(let i=0;i<localStorage.length;i++){
+    const key=localStorage.key(i);
+    if(!key||key.indexOf(P)!==0)continue;
+    const name=key.slice(P.length);if(!syncedName(name))continue;
+    // Unreadable (text from a very old version or a backup): left alone, and not taken as deleted either
+    let v;try{v=JSON.parse(localStorage.getItem(key))}catch(e){bad[name]=1;continue}
+    // No time noted (saved before sync existed): an empty starting value never wins over real data
+    if(!(+T[name]>0)){T[name]=(Array.isArray(v)||isRec(v))&&blankVal(v)?1:(firstT||Date.now());fix=true}
+    k[name]={t:+T[name],v};
+  }
+  Object.keys(T).forEach(name=>{if(!k[name]&&!bad[name]&&syncedName(name)&&+T[name]>0)k[name]={t:+T[name],x:1}});
+  if(fix)cloudPut(SYNC_T,T);
+  const pass=cloudGet(SYNC_PASS);
+  if(isRec(pass))Object.keys(pass).forEach(name=>{if(!syncedName(name)&&!k[name]&&syncEntryOk(pass[name]))k[name]=pass[name]});
+  const del=cloudGet(SYNC_DEL);
+  return {v:1,k,del:isRec(del)?del:{}};
+};
+const pickBy=(x,y,score)=>{const a=score(x),b=score(y);if(a!==b)return a>b?x:y;return canon(x)>=canon(y)?x:y};
+// Two versions of one entry: the one changed last; neither changed: keep the fields either one has
+const syncPick=(x,y)=>{const a=+x.mt||0,b=+y.mt||0;if(a!==b)return a>b?x:y;const cx=canon(x),cy=canon(y);return cx===cy?x:cx<cy?Object.assign({},x,y):Object.assign({},y,x)};
+const gone=(dead,key,e)=>{const t=isRec(dead)?dead[key]:null;return t!=null&&+t>=(+e.mt||0)};
+const mergeList=(name,a,b,dead)=>{
+  const m=new Map();
+  [a,b].forEach(arr=>{
+    const list=Array.isArray(arr)?(syncIds(name,arr,dead)||arr):[];
+    list.forEach(e=>{if(!isRec(e)||e.id==null)return;const id=String(e.id),c=m.get(id);m.set(id,c?syncPick(c,e):e)});
+  });
+  return [...m.values()].filter(e=>!gone(dead,String(e.id),e)).sort(SYNC_LISTS[name].sort);
+};
+// Per exercise: dated entries joined by day, oldest first, newest kept
+const mergeDated=(a,b,field,cap,pick,dead)=>{
+  const A=isRec(a)?a:{},B=isRec(b)?b:{},out={};
+  new Set([...Object.keys(A),...Object.keys(B)]).forEach(k=>{
+    const m=new Map();
+    [A[k],B[k]].forEach(arr=>{if(Array.isArray(arr))arr.forEach(e=>{if(!isRec(e)||typeof e[field]!=='string')return;const c=m.get(e[field]);m.set(e[field],c?pick(c,e):e)})});
+    const arr=[...m.values()].filter(e=>!gone(dead,k+'|'+e[field],e)).sort((x,y)=>scmp(x[field],y[field])).slice(-cap);
+    if(arr.length)out[k]=arr;
+  });
+  return out;
+};
+const SYNC_MERGE={
+  prs:(a,b)=>{const A=isRec(a)?a:{},B=isRec(b)?b:{},out={};new Set([...Object.keys(A),...Object.keys(B)]).forEach(k=>{out[k]=A[k]===undefined?B[k]:B[k]===undefined?A[k]:pickBy(A[k],B[k],v=>isRec(v)?(+v.e1rm||0):-1)});return out},
+  e1rmLog:(a,b)=>mergeDated(a,b,'date',30,(x,y)=>pickBy(x,y,v=>+v.e1rm||0)),
+  exLog:(a,b,del)=>mergeDated(a,b,'d',EX_LOG_MAX,(x,y)=>(+x.mt||0)!==(+y.mt||0)?((+x.mt||0)>(+y.mt||0)?x:y):pickBy(x,y,v=>Array.isArray(v.s)?v.s.length:0),del.exLog),
+  wellness:(a,b)=>{
+    const m=new Map();
+    [a,b].forEach(arr=>{if(Array.isArray(arr))arr.forEach(e=>{if(!isRec(e)||typeof e.d!=='string')return;const c=m.get(e.d);m.set(e.d,c?pickBy(c,e,v=>Object.keys(v).filter(f=>v[f]!=null).length):e)})});
+    return [...m.values()].sort((x,y)=>scmp(x.d,y.d)).slice(-WELLNESS_MAX);
+  },
+};
+// Field by field against what the copies last agreed (base): changed on one side, that side's change;
+// changed on both, the newer change
+const mergeFields=(l,r,b,lt,rt)=>{
+  const L=isRec(l)?l:{},R=isRec(r)?r:{},B=isRec(b)?b:{},out={};
+  new Set([...Object.keys(L),...Object.keys(R),...Object.keys(B)]).forEach(f=>{
+    const lc=L[f]===undefined?'':canon(L[f]),rc=R[f]===undefined?'':canon(R[f]),bc=B[f]===undefined?'':canon(B[f]);
+    const v=lc===rc?L[f]:lc===bc?R[f]:rc===bc?L[f]:(lt>rt||(lt===rt&&lc>rc))?L[f]:R[f];
+    if(v!==undefined)out[f]=v;
+  });
+  return out;
+};
+const syncKind=(n)=>SYNC_LISTS[n]?'list':SYNC_MERGE[n]?'merge':/^(weekDone|swaps|proteinLog|exHistory|(dayLog|setsOverride|dayCheckin)_.+)$/.test(n)?'fields':'value';
+// This week's boards and swaps: on a copy's first sync they aren't mixed (an old copy's leftover week would
+// show sets and done days that never happened); the newer copy's board is taken whole
+const SYNC_BOARD=/^(weekDone|swaps|(dayLog|setsOverride|dayCheckin)_.+)$/;
+const syncEntryOk=(e)=>isRec(e)&&typeof e.t==='number'&&isFinite(e.t)&&(e.x===1||'v' in e);
+const newer=(a,b)=>a.t!==b.t?(a.t>b.t?a:b):(canon(a)>=canon(b)?a:b);
+const mergeItem=(name,a,b,base,del,first)=>{
+  if(!syncEntryOk(a))return syncEntryOk(b)?b:null;
+  if(!syncEntryOk(b))return a;
+  const kind=syncKind(name);
+  // single values, both removed, or a board on this copy's first sync: the newer one, whole
+  if(kind==='value'||(a.x&&b.x)||(first&&kind==='fields'&&SYNC_BOARD.test(name)&&!(name in base)))return newer(a,b);
+  const t=Math.max(a.t,b.t),av=a.x?undefined:a.v,bv=b.x?undefined:b.v;
+  if(kind==='list')return {t,v:mergeList(name,av,bv,del[name])};   // removing a whole list never deletes entries
+  if(kind==='merge')return {t,v:SYNC_MERGE[name](av,bv,del)};
+  return {t,v:mergeFields(av,bv,base[name],a.t,b.t)}; // not agreed yet (new since the last sync): base is empty
+};
+const syncMerge=(L,R,base,first)=>{
+  const del={};
+  [L.del,R.del].forEach(d=>{if(isRec(d))Object.keys(d).forEach(list=>{
+    if(!isRec(d[list]))return;const o=del[list]=del[list]||{};
+    Object.keys(d[list]).forEach(id=>{const t=+d[list][id];if(t>0&&!(o[id]>=t))o[id]=t});
+  })});
+  const k={},RK=isRec(R.k)?R.k:{};
+  new Set([...Object.keys(L.k),...Object.keys(RK)]).forEach(n=>{
+    // Items this version doesn't sync (a newer version's) pass through untouched
+    const e=syncedName(n)?mergeItem(n,L.k[n],RK[n],base,del,first):(syncEntryOk(RK[n])?RK[n]:null);
+    if(e)k[n]=e;
+  });
+  return {v:1,k,del};
+};
+const syncWouldChange=(L,M)=>Object.keys(M.k).some(n=>{
+  if(!syncedName(n))return false;
+  const a=L.k[n],b=M.k[n];
+  if(!a)return !b.x;
+  if(!!a.x!==!!b.x)return true;
+  return !a.x&&canon(a.v)!==canon(b.v);
+});
+const syncNotify=(changed)=>{
+  // Custom exercises are read once at start-up: add the other copy's to this session's list
+  if(changed.includes('customExercises')){try{ld('customExercises',[]).filter(e=>e&&e.id&&e.n).forEach(e=>{const i=EXDB.findIndex(x=>x.id===e.id);if(i>=0)EXDB[i]=e;else EXDB.push(e);exMap[e.id]=e})}catch(e){}}
+  try{window.dispatchEvent(new CustomEvent('ic-synced',{detail:changed}))}catch(e){}
+};
+// Put the merged data in place here; returns the items that changed
+const syncApply=(M)=>{
+  const T=cloudGet(SYNC_T)||{},changed=[],pass={};
+  try{
+    Object.keys(M.k).forEach(n=>{
+      if(!syncedName(n)){pass[n]=M.k[n];return}
+      const e=M.k[n],key=P+n,cur=localStorage.getItem(key);
+      if(e.x){if(cur!==null){localStorage.removeItem(key);changed.push(n)}}
+      else{
+        let same=false;try{same=cur!==null&&canon(JSON.parse(cur))===canon(e.v)}catch(x){}
+        if(!same){localStorage.setItem(key,JSON.stringify(e.v));changed.push(n)}
+      }
+      T[n]=e.t;
+    });
+  }finally{
+    cloudPut(SYNC_T,T);cloudPut(SYNC_DEL,M.del);cloudPut(SYNC_PASS,Object.keys(pass).length?pass:null);
+    if(changed.length)syncNotify(changed);
+  }
+  return changed;
+};
+const syncSaveBase=(D)=>{
+  const b={};
+  if(D&&isRec(D.k))Object.keys(D.k).forEach(n=>{const e=D.k[n];if(syncEntryOk(e)&&!e.x&&syncKind(n)==='fields')b[n]=e.v});
+  cloudPut(SYNC_BASE,b);
+};
+const syncBody=(data)=>{
+  const s=JSON.stringify({data,device:syncDevice(),app_version:'__VERSION__'});
+  if(s.length>4000000)throw cloudErr('server','Too much data to sync — use Export Backup'); // the cloud stores it a little bigger (5 MB cap)
+  return s;
+};
+const syncHead=async()=>{const r=await cloudApi('/rest/v1/ironclad_sync?select=rev');return Array.isArray(r)&&r[0]?+r[0].rev||0:0};
+const syncFetch=async()=>{const r=await cloudApi('/rest/v1/ironclad_sync?select=rev,data');return Array.isArray(r)&&r[0]?{rev:+r[0].rev||0,data:r[0].data}:null};
+// Write only over the rev this copy read (0 back: another copy wrote first)
+const syncPut=async(uid,data,rev)=>{
+  const opts={method:rev?'PATCH':'POST',headers:{'Content-Type':'application/json',Prefer:'return=representation'},body:syncBody(data)};
+  try{
+    const r=await cloudApi(rev?'/rest/v1/ironclad_sync?user_id=eq.'+encodeURIComponent(uid)+'&rev=eq.'+rev+'&select=rev':'/rest/v1/ironclad_sync?select=rev',opts);
+    return Array.isArray(r)&&r[0]?+r[0].rev||0:0;
+  }catch(e){if(e.status===409)return 0;throw e}
+};
+let syncBusy=null,syncAgain=false,syncHold=0,syncTimer=null,syncDue=0,syncWanted=false;
+const syncTyping=()=>{const a=document.activeElement;return !!a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)};
+const syncSafe=()=>!syncHold&&!syncTyping();
+const syncRun=async(why)=>{
+  const sess=cloudSession();
+  if(!sess||!sess.uid)return {skipped:'signed-out'};
+  let st=syncState();
+  if(st.uid!==sess.uid){cloudPut(SYNC_BASE,null);st=setSyncState({uid:sess.uid,rev:0,hash:null,at:null,err:null,offline:false})}
+  if(why!=='manual'&&st.paused&&Date.now()-st.paused<600000)return {skipped:'paused'};
+  if(!syncSafe())return {skipped:'busy'};
+  const same=()=>{const s=cloudSession();return !!s&&s.uid===sess.uid}; // still signed in to the same account
+  syncNormalize();
+  for(let tries=0;tries<4;tries++){
+    if(!same())return {skipped:'signed-out'};
+    const w0=syncWrites,req=+syncState().mergeReq||0;
+    const L=syncLocal(st.rev?0:syncActivity());
+    const lc=canon(L),h=await sha256Hex(lc);
+    const head=await syncHead();
+    // After a restore this copy always merges: what the restore left out of a list isn't a deletion
+    if(head&&head===st.rev&&!req){
+      if(h===st.hash){st=setSyncState({at:Date.now(),err:null,offline:false,paused:0});return {ok:true,changed:[]}}
+      // Only this copy changed since the last sync: send it
+      const rev=await syncPut(sess.uid,L,head);
+      if(rev){syncSaveBase(L);st=setSyncState({rev,hash:h,at:Date.now(),err:null,offline:false,paused:0});return {ok:true,changed:[]}}
+      continue;
+    }
+    // Nothing in the cloud and nothing here yet (a fresh install): nothing to share
+    if(!head&&!Object.keys(L.k).some(n=>syncedName(n)&&!L.k[n].x)&&!Object.keys(L.del).length){st=setSyncState({at:Date.now(),err:null,offline:false,paused:0});return {ok:true,changed:[]}}
+    const R=head?await syncFetch():null;
+    if(head&&!R)continue;
+    if(R&&(!isRec(R.data)||!isRec(R.data.k)))throw cloudErr('server','The synced data looks damaged — nothing was changed on this device');
+    if(R&&+R.data.v>1)throw cloudErr('server','Another copy has a newer IronClad — update this one to keep syncing (close and reopen it)');
+    const M=R?syncMerge(L,R.data,cloudGet(SYNC_BASE)||{},!st.rev):L;
+    const mc=R?canon(M):lc;
+    // The first merge on this copy: keep a cloud backup of how it was, so it can always be put back
+    if(!st.rev&&R&&syncWouldChange(L,M)&&historySummary(localStorage.getItem(P+'history')).n>0)await cloudBackup('manual',false);
+    if(syncWrites!==w0)continue;          // changed here while we were busy: start again with the new data
+    if(!syncSafe())return {skipped:'busy'};
+    if(!same())return {skipped:'signed-out'}; // signed out (or into another account) while this ran: merged against the wrong copy
+    let changed=[];
+    if(mc!==lc){changed=syncApply(M);if(R)syncSaveBase(R.data)}
+    let rev=R?R.rev:0;
+    if(!R||mc!==canon(R.data)){
+      const r=await syncPut(sess.uid,M,rev);
+      if(!r){st=setSyncState({hash:null});continue}  // another copy wrote first: read and merge again
+      rev=r;
+    }
+    syncSaveBase(M);
+    const mh=await sha256Hex(mc),cur=+syncState().mergeReq||0; // a restore made while this ran still needs its own merge
+    st=setSyncState({rev,hash:mh,at:Date.now(),err:null,offline:false,paused:0,mergeReq:cur===req?0:cur});
+    return {ok:true,changed};
+  }
+  return {skipped:'conflict'};
+};
+const syncNow=(why)=>{
+  if(syncBusy){syncAgain=true;return syncBusy}
+  clearTimeout(syncTimer);syncTimer=null;syncDue=0;
+  const p=(async()=>{
+    try{
+      const r=await syncRun(why);
+      if(r&&(r.skipped==='busy'||r.skipped==='conflict'))syncWanted=true;
+      return r;
+    }catch(e){
+      const limit=/limit reached/i.test((e&&e.message)||'');
+      setSyncState({offline:e.kind==='offline',paused:limit?Date.now():0,
+        err:e.kind==='offline'?null:limit?'Sync paused — lots of changes this hour; it carries on by itself':e.kind==='auth'?'Signed out of the cloud — sign in again to keep syncing'
+          :/check constraint/i.test((e&&e.message)||'')?'Too much data to sync — use Export Backup':(e.message||'Sync failed')});
+      throw e;
+    }
+  })();
+  syncBusy=p;syncPing();
+  p.then(()=>{},()=>{}).then(()=>{syncBusy=null;syncPing();if(syncAgain){syncAgain=false;syncSoon('again',1500)}});
+  return p;
+};
+// A few seconds after a change (a steady stream of changes still syncs within 20s)
+const syncSoon=(why,ms)=>{
+  if(!cloudSession())return;
+  const now=Date.now();
+  if(!syncDue)syncDue=now+20000;
+  clearTimeout(syncTimer);
+  syncTimer=setTimeout(()=>{syncTimer=null;syncDue=0;syncNow(why).catch(()=>{})},Math.max(0,Math.min(now+(ms==null?4000:ms),syncDue)-now));
+};
+// A restore (or undoing one) is a change made here on purpose: what it put back wins over older copies,
+// entries deleted since come back, and the other copies get it all at the next sync
+const syncRestored=(names)=>{
+  try{
+    const now=Date.now(),T=cloudGet(SYNC_T)||{},dead=cloudGet(SYNC_DEL)||{};
+    names.filter(syncedName).forEach(n=>{
+      T[n]=Math.max(now,(+T[n]||0)+1);
+      const v=ld(n,null);let out=null;
+      if(SYNC_LISTS[n]&&Array.isArray(v)){
+        const d=isRec(dead[n])?dead[n]:{};
+        out=(syncIds(n,v,d)||v).map(e=>isRec(e)&&e.id!=null&&d[String(e.id)]!=null?Object.assign({},e,{mt:now}):e);
+      }else if(n==='exLog'&&isRec(v)&&isRec(dead.exLog)){
+        out={};Object.keys(v).forEach(eid=>{out[eid]=Array.isArray(v[eid])?v[eid].map(s=>isRec(s)&&dead.exLog[eid+'|'+s.d]!=null?Object.assign({},s,{mt:now}):s):v[eid]});
+      }
+      if(out)localStorage.setItem(P+n,JSON.stringify(out));
+    });
+    cloudPut(SYNC_T,T);
+  }catch(e){}
+  // The restored lists may lack newer entries: the next sync merges them back in rather than sending these over them
+  try{setSyncState({mergeReq:Math.max(Date.now(),(+syncState().mergeReq||0)+1)})}catch(e){}
+  syncWrites++;
+};
+// Signed out: this copy stops syncing (its data and deletions stay; signing in again merges as a first sync)
+const syncReset=()=>{cloudPut(SYNC_BASE,null);setSyncState({uid:null,rev:0,hash:null,at:null,err:null,offline:false,paused:0})};
+syncNormalize(); // every list entry has an id before any screen reads it
+window.addEventListener('storage',(e)=>{if(!e.key||e.key.indexOf(P)===0)syncWrites++}); // another tab of this site changed something
+document.addEventListener('focusout',()=>{if(syncWanted){syncWanted=false;syncSoon('typed',2000)}});
+
 const CloudCard=({showToast,restoreMode})=>{
   const[sess,setSess]=useState(cloudSession);
   const[st,setSt]=useState(cloudState);
@@ -3363,7 +3740,9 @@ const CloudCard=({showToast,restoreMode})=>{
   const[err,setErr]=useState('');
   const[sent,setSent]=useState('');
   const[list,setList]=useState(null);
+  const[sy,setSy]=useState(()=>({...syncState(),busy:!!syncBusy}));
   useEffect(()=>{const f=()=>{setSess(cloudSession());setSt(cloudState())};window.addEventListener('ic-cloud',f);return()=>window.removeEventListener('ic-cloud',f)},[]);
+  useEffect(()=>{const f=()=>setSy({...syncState(),busy:!!syncBusy});window.addEventListener('ic-sync',f);return()=>window.removeEventListener('ic-sync',f)},[]);
   const sendReset=async()=>{
     setBusy('reset');setErr('');setSent('');
     try{setSent(await cloudSendReset(email))}
@@ -3379,8 +3758,9 @@ const CloudCard=({showToast,restoreMode})=>{
   const signIn=async()=>{
     setBusy('signin');setErr('');
     try{await cloudSignIn(email,pw);setPw('');setSess(cloudSession());setSt(cloudState());
+      syncSoon('signin',0); // brings in everything from your other copies (and sends this one's)
       if(restoreMode){setBusy('');loadList();return}
-      showToast('Signed in — backing up');
+      showToast('Signed in — backing up and syncing');
       cloudBackup('manual',false).then(r=>{if(r&&r.ok)showToast('Backed up to the cloud')}).catch(()=>{});
       garminSync(true).catch(()=>{});
     }catch(e){setErr(cloudErrText(e))}
@@ -3392,6 +3772,15 @@ const CloudCard=({showToast,restoreMode})=>{
     catch(e){setErr(cloudErrText(e))}
     setBusy('');setSess(cloudSession());setSt(cloudState());
   };
+  const syncTap=async()=>{
+    setBusy('sync');setErr('');
+    try{const r=await syncNow('manual');
+      if(r&&r.ok)showToast(r.changed&&r.changed.length?'Synced — updated from your other IronClad':'Synced — everything is up to date');
+      else if(r&&r.skipped==='busy')showToast('Finish typing (or close the workout) and it syncs by itself');
+      else if(r&&r.skipped==='conflict')showToast('Your other IronClad is saving too — trying again in a moment');}
+    catch(e){setErr(cloudErrText(e))}
+    setBusy('');setSess(cloudSession());
+  };
   const restore=async(row)=>{
     setBusy('r'+row.id);setErr('');
     try{const text=await cloudBackupText(row.id);restoreBackupText(text,showToast)}
@@ -3399,14 +3788,14 @@ const CloudCard=({showToast,restoreMode})=>{
     setBusy('');
   };
   const signOut=async()=>{
-    if(!confirm('Sign out of cloud backup on this phone? Your backups stay in the cloud and your data stays on this phone.'))return;
+    if(!confirm('Sign out of the cloud on this phone? It stops backing up and syncing here. Your backups and synced data stay in the cloud, and your data stays on this phone.'))return;
     await cloudSignOut();setSess(null);setList(null);setSt(cloudState());showToast('Signed out');
   };
   const btn={width:'100%',marginBottom:8};
   if(!sess)return (
     <div>
       <div style={{fontSize:12,color:'var(--t2)',lineHeight:1.5,marginBottom:10}}>
-        {restoreMode?'Sign in to see the backups saved from your old phone or copy.':'Back up automatically after every workout. It\'s the same account as Budget Vault, and only you can see the backups.'}
+        {restoreMode?'Sign in to bring your workouts across from your other copy (they stay in sync from then on), or to pick a backup.':'Back up automatically after every workout, and keep the website and the Home Screen app in sync. It\'s the same account as Budget Vault, and only you can see your data.'}
         {' '}First time? Budget Vault signs in with email links, so choose a password here: type your email and tap <b>Set or Reset Password</b>. It isn't your Budget Vault master password.
       </div>
       <input className="inp" style={{width:'100%',textAlign:'left',marginBottom:8}} type="email" autoComplete="username" autoCapitalize="none" placeholder="Email" value={email} onChange={e=>setEmail(e.target.value)} />
@@ -3419,15 +3808,21 @@ const CloudCard=({showToast,restoreMode})=>{
     </div>
   );
   const statusColor=st.error?'var(--org)':st.pending?'var(--org)':st.at?'var(--grn)':'var(--t2)';
+  const syncText=sy.busy?'Syncing…':sy.err?'Paused':sy.offline?'Waiting for signal':sy.at&&sy.uid===sess.uid?'Synced '+fmtWhen(sy.at):'Starting…';
+  const syncColor=sy.err||sy.offline?'var(--org)':sy.at&&!sy.busy?'var(--grn)':'var(--t2)';
   return (
     <div>
       <div style={{fontSize:12,lineHeight:1.7,marginBottom:10}}>
         <div>Signed in: <b>{sess.email||'your account'}</b></div>
         <div>Last cloud backup: <b className="cloud-status" style={{color:statusColor}}>{st.at?fmtWhen(st.at):'not yet'}</b></div>
         {st.pending&&!st.error&&<div style={{color:'var(--org)'}}>Waiting for signal — it backs up by itself</div>}
+        <div>Sync: <b className="sync-status" style={{color:syncColor}}>{syncText}</b></div>
+        {sy.err&&<div className="sync-err" style={{color:'var(--org)'}}>{sy.err}</div>}
         {(err||st.error)&&<div className="cloud-err" style={{color:'var(--org)'}}>{err||st.error}</div>}
+        {!restoreMode&&<div style={{color:'var(--t2)',lineHeight:1.5,marginTop:4}}>Sign in on the website and the Home Screen app and they keep each other up to date: workouts, weights, settings and deletions. Anything you log offline syncs when you have signal.</div>}
       </div>
       {!restoreMode&&<button className="btn btn-g" style={btn} disabled={!!busy} onClick={backupNow}>{busy==='backup'?'Backing up…':'Back Up Now'}</button>}
+      {!restoreMode&&<button className="btn btn-s" style={btn} disabled={!!busy} onClick={syncTap}>{busy==='sync'?'Syncing…':'Sync Now'}</button>}
       <button className="btn btn-s" style={btn} disabled={!!busy} onClick={()=>list&&!restoreMode?setList(null):loadList()}>{busy==='list'?'Loading…':list&&!restoreMode?'Hide Cloud Backups':'Restore From Cloud'}</button>
       {list&&(list.length===0?<div style={{fontSize:12,color:'var(--t2)',marginBottom:8}}>No cloud backups yet.</div>:(
         <div style={{marginBottom:8}}>
@@ -3467,7 +3862,7 @@ const GarminCard=({showToast})=>{
     catch(e){setErr(cloudErrText(e))}
     setBusy('');
   };
-  const syncNow=async()=>{
+  const garminNow=async()=>{
     setBusy('sync');setErr('');
     try{const r=await garminSync(true);if(r&&r.linked)showToast('Garmin data updated')}
     catch(e){setErr(cloudErrText(e))}
@@ -3493,7 +3888,7 @@ const GarminCard=({showToast})=>{
           {last&&<div className="garmin-last" style={{color:'var(--t2)'}}>{fmtDate(last.d+'T12:00:00')}: {line||'no sleep or HRV yet'}</div>}
         </div>
         {errLine}
-        <button className="btn btn-g" style={{width:'100%',marginBottom:8}} disabled={!!busy} onClick={syncNow}>{busy==='sync'?'Syncing…':'Sync Now'}</button>
+        <button className="btn btn-g" style={{width:'100%',marginBottom:8}} disabled={!!busy} onClick={garminNow}>{busy==='sync'?'Updating…':'Update Garmin Data'}</button>
         <button className="btn btn-s" style={{width:'100%'}} disabled={!!busy} onClick={disconnect}>{busy==='unlink'?'Disconnecting…':'Disconnect'}</button>
       </div>
     );
@@ -3528,11 +3923,11 @@ const FirstRunRestore=({showToast})=>{
   return (
     <div className="card" style={{padding:14,borderLeft:'3px solid var(--blu)'}}>
       <div style={{fontSize:15,fontWeight:700,marginBottom:4}}>Moving from another copy of IronClad?</div>
-      <div style={{fontSize:12,color:'var(--t2)',lineHeight:1.5,marginBottom:10}}>This app keeps its own storage. Restore from the cloud, or from the backup you copied or exported from your old copy, to bring your workouts across.</div>
+      <div style={{fontSize:12,color:'var(--t2)',lineHeight:1.5,marginBottom:10}}>This app keeps its own storage. Sign in to the cloud to bring your workouts across from your other copy (they stay in sync from then on), or restore a backup you copied or exported.</div>
       {cloud?(
         <div style={{marginBottom:8}}><CloudCard showToast={showToast} restoreMode /></div>
       ):(
-        <button className="btn btn-g" style={{width:'100%',marginBottom:8}} onClick={()=>setCloud(true)}>Restore From Cloud</button>
+        <button className="btn btn-g" style={{width:'100%',marginBottom:8}} onClick={()=>setCloud(true)}>Sign In to Sync</button>
       )}
       {paste?(
         <>
@@ -3577,7 +3972,7 @@ const SettingsTab=({showToast})=>{
     if(!w)return;
     sv('bodyweight',w);setBw(w);
     const wl=ld('weightLog',[]);
-    wl.push({kg:w,date:today()});
+    wl.push({id:newId('w'),kg:w,date:today()});
     sv('weightLog',wl);
     showToast('Weight saved: '+w+'kg');
   };
@@ -3602,7 +3997,8 @@ const SettingsTab=({showToast})=>{
   },[]);
 
   const clearAll=()=>{
-    if(confirm('Delete ALL data on this phone? This cannot be undone'+(cloudSession()?' here (your cloud backups are kept).':'.'))){
+    if(confirm('Delete ALL data on this phone? This cannot be undone'+(cloudSession()?' here. It also signs this phone out of the cloud: your synced data, cloud backups and other copies are kept.':'.'))){
+      syncWrites++; // a sync half-way through starts over (signed out, so it stops) instead of writing data back
       Object.keys(localStorage).filter(k=>k.startsWith('ic17_')).forEach(k=>localStorage.removeItem(k));
       showToast('All data cleared');
       setTimeout(()=>window.location.reload(),1000);
@@ -3788,6 +4184,7 @@ const PasswordSetup=({ret,onDone,showToast})=>{
         showToast('Password saved — signed in');
         cloudBackup('manual',false).catch(()=>{});
         garminSync(true).catch(()=>{});
+        syncSoon('signin',500);
         onDone('settings');
         return;
       }
@@ -3835,13 +4232,23 @@ const App=()=>{
   // A new version downloaded in the background while the app was open (see the service worker script)
   const[updateReady,setUpdateReady]=useState(()=>!!window.__icUpdateReady);
   useEffect(()=>{const f=()=>setUpdateReady(true);window.addEventListener('ic-update-ready',f);return()=>window.removeEventListener('ic-update-ready',f)},[]);
-  // Cloud backup in the background: on open, when brought back to the front, and when signal returns
+  // Cloud backup in the background: on open, when brought back to the front, and when signal returns.
+  // Sync: on open, back at the front, signal back, every minute while open, and on the way out.
   useEffect(()=>{
     const front=()=>{if(document.visibilityState==='visible'){cloudAuto('daily');garminSync(false).catch(()=>{})}};
-    const online=()=>{cloudAuto('daily');garminSync(false).catch(()=>{})};
+    const vis=()=>{front();syncSoon(document.visibilityState==='visible'?'front':'hide',document.visibilityState==='visible'?300:0)};
+    const online=()=>{cloudAuto('daily');garminSync(false).catch(()=>{});syncSoon('online',300)};
     const t=setTimeout(front,1500);
-    document.addEventListener('visibilitychange',front);window.addEventListener('online',online);
-    return()=>{clearTimeout(t);document.removeEventListener('visibilitychange',front);window.removeEventListener('online',online)};
+    syncSoon('open',200);
+    const poll=setInterval(()=>{if(document.visibilityState==='visible')syncSoon('poll',0)},60000);
+    document.addEventListener('visibilitychange',vis);window.addEventListener('online',online);
+    return()=>{clearTimeout(t);clearInterval(poll);document.removeEventListener('visibilitychange',vis);window.removeEventListener('online',online)};
+  },[]);
+  // Changes from your other copy were put in place: every screen reloads its data
+  const[dataVer,setDataVer]=useState(0);
+  useEffect(()=>{
+    const f=()=>{setDataVer(v=>v+1);setToast('Synced with your other IronClad')};
+    window.addEventListener('ic-synced',f);return()=>window.removeEventListener('ic-synced',f);
   },[]);
 
   if(authRet)return (
@@ -3860,7 +4267,7 @@ const App=()=>{
   ];
 
   return (
-    <div className="app">
+    <div className="app" key={dataVer}>
       {tab==='workout' && <WorkoutTab showToast={showToast} onOpenDay={(day,phase)=>setDayView({day,phase})} />}
       {tab==='progress' && <ProgressTab showToast={showToast} />}
       {tab==='library' && <LibraryTab />}
@@ -3891,7 +4298,7 @@ class ErrorBoundary extends React.Component{
     if(!this.state.err)return this.props.children;
     const copy=()=>{
       let text='';
-      try{text=backupJSON()}catch(e){try{const d={};Object.keys(localStorage).filter(k=>k.startsWith(P)&&!BACKUP_SKIP.includes(k)).forEach(k=>{d[k]=localStorage.getItem(k)});text=JSON.stringify(d)}catch(x){}}
+      try{text=backupJSON()}catch(e){try{const d={};Object.keys(localStorage).filter(backupKey).forEach(k=>{d[k]=localStorage.getItem(k)});text=JSON.stringify(d)}catch(x){}}
       (navigator.clipboard?navigator.clipboard.writeText(text):Promise.reject())
         .then(()=>this.setState({note:'Backup copied — paste it into Notes before anything else.'}),()=>this.setState({note:'Copy failed.'}));
     };

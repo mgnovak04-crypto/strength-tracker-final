@@ -1,6 +1,6 @@
 {
   "name": "ironclad-pro",
-  "version": "20.3.0",
+  "version": "21.0.0",
   "private": true,
   "description": "IronClad Pro — knee-safe full-body strength tracker (installable PWA)",
   "scripts": {
