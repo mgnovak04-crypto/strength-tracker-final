@@ -244,20 +244,34 @@ const linSlope=(pts)=>{
 const localDay=(t=Date.now())=>{const d=new Date(t);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
 const fmtSleep=(h)=>{const m=Math.round(Number(h)*60);return Math.floor(m/60)+'h'+String(m%60).padStart(2,'0')};
 // Garmin (through intervals.icu): last night against your own normal over the four weeks before it.
-// Falls back to yesterday's record (shown, but not scored) when today's hasn't synced yet.
+// Falls back to yesterday's record (shown, but not scored) when today's hasn't synced yet — a record for
+// today with only steps or weight in it doesn't count as last night.
+const NIGHT_KEYS=['sleep','hrv','rhr'];
+const nightVal=(v)=>v!=null&&v!==''&&isFinite(Number(v))?Number(v):null;
+const hasNight=(x)=>!!x&&NIGHT_KEYS.some(k=>nightVal(x[k])!=null);
+const wellDays=(w)=>(Array.isArray(w)?w:[]).filter(x=>x&&typeof x.d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x.d));
 const garminNight=(w)=>{
-  const days=(Array.isArray(w)?w:[]).filter(x=>x&&typeof x.d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(x.d));
+  const days=wellDays(w);
   if(!days.length)return null;
   const t=localDay(),y=localDay(Date.now()-86400000);
-  const cur=days.find(x=>x.d===t)||days.find(x=>x.d===y);
+  const cur=days.find(x=>x.d===t&&hasNight(x))||days.find(x=>x.d===y&&hasNight(x));
   if(!cur)return null;
   const from=localDay(new Date(cur.d+'T12:00:00').getTime()-28*86400000);
   const prior=days.filter(x=>x.d<cur.d&&x.d>=from);
   const avg=(k)=>{const v=prior.map(x=>Number(x[k])).filter(n=>isFinite(n)&&n>0);return v.length>=4?v.reduce((a,b)=>a+b,0)/v.length:null};
-  const n=(v)=>v!=null&&v!==''&&isFinite(Number(v))?Number(v):null;
-  const hrv=n(cur.hrv),rhr=n(cur.rhr),sleep=n(cur.sleep),bh=avg('hrv'),br=avg('rhr');
-  if(hrv==null&&rhr==null&&sleep==null)return null;
+  const hrv=nightVal(cur.hrv),rhr=nightVal(cur.rhr),sleep=nightVal(cur.sleep),bh=avg('hrv'),br=avg('rhr');
   return {d:cur.d,fresh:cur.d===t,sleep,hrv,rhr,hrvPct:hrv!=null&&bh?Math.round((hrv/bh-1)*100):null,rhrUp:rhr!=null&&br?Math.round(rhr-br):null};
+};
+// Whether last night is in from Garmin with what your nights usually have: of sleep, HRV and resting HR, each
+// one most of the two weeks before had (so a watch that doesn't record HRV isn't waited on). Pieces can arrive
+// a few minutes apart, so until then the app keeps checking every 15 minutes instead of every 4 hours.
+const garminNightIn=(w)=>{
+  const days=wellDays(w),t=localDay(),cur=days.find(x=>x.d===t);
+  if(!hasNight(cur))return false;
+  const from=localDay(Date.now()-14*86400000);
+  const prior=days.filter(x=>x.d<t&&x.d>=from&&hasNight(x));
+  const usual=prior.length>=3?NIGHT_KEYS.filter(k=>prior.filter(x=>nightVal(x[k])!=null).length*2>prior.length):[];
+  return usual.every(k=>nightVal(cur[k])!=null);
 };
 const garminLine=(g)=>{
   if(!g)return '';
@@ -1886,6 +1900,9 @@ const estDayMinutes=(day)=>{
 
 // === TODAY DASHBOARD ===
 const TodayCard=({days,weekDone,phase,onOpenDay})=>{
+  // Garmin data fetched in the background (on open, or last night coming in) shows in readiness straight away
+  const[,setGarminTick]=useState(0);
+  useEffect(()=>{const f=()=>setGarminTick(v=>v+1);window.addEventListener('ic-garmin',f);return()=>window.removeEventListener('ic-garmin',f)},[]);
   const[wGoal,setWGoal]=useState(ld('weeklyGoal',3));
   const setGoal=(g)=>{const v=Math.max(1,Math.min(7,g));setWGoal(v);sv('weeklyGoal',v)};
   const bw=ld('bodyweight',80);
@@ -3358,17 +3375,22 @@ const garminResult=(r)=>{
   setGarminState({linked:true,athlete:r.athlete||'',lastSync:Date.now(),error:null});
   return {linked:true,n};
 };
-// Background sync: on open / back to the front, at most every 4 hours (10 minutes after a failed try).
+// Background sync: on open, back at the front, signal back, and every minute while open — every 15 minutes
+// until last night is in (so it's there for a morning workout), then every 4 hours; never within 10 minutes
+// of a try. Not connected: looks once a day (Garmin may have been connected on your other copy).
 // force (Update Garmin Data, or finding out whether this account is linked) skips the waits.
+const GARMIN_EVERY=4*3600000,GARMIN_WAITING=15*60000,GARMIN_RETRY=10*60000,GARMIN_UNLINKED=24*3600000;
+// Time since a stamp; none, or one ahead of the clock (the phone's clock was changed), counts as long ago
+const garminAgo=(t)=>{const a=Date.now()-(+t||0);return t&&a>=0?a:Infinity};
 let garminBusy=null;
 const garminSync=(force)=>{
   if(garminBusy)return garminBusy;
   if(!cloudSession())return Promise.resolve({skipped:'signed-out'});
   const st=garminState();
   if(!force){
-    if(st.linked===false)return Promise.resolve({skipped:'not-linked'});
-    if(st.tried&&Date.now()-st.tried<10*60000)return Promise.resolve({skipped:'tried'});
-    if(st.linked&&st.lastSync&&Date.now()-st.lastSync<4*3600000)return Promise.resolve({skipped:'recent'});
+    if(st.linked===false&&garminAgo(st.tried)<GARMIN_UNLINKED)return Promise.resolve({skipped:'not-linked'});
+    if(garminAgo(st.tried)<GARMIN_RETRY)return Promise.resolve({skipped:'tried'});
+    if(st.linked&&garminAgo(st.lastSync)<(garminNightIn(ld('wellness',[]))?GARMIN_EVERY:GARMIN_WAITING))return Promise.resolve({skipped:'recent'});
   }
   setGarminState({tried:Date.now()});
   garminBusy=garminCall('sync').then(garminResult,e=>{if(e.kind!=='offline')setGarminState({error:e.message});throw e})
@@ -3896,6 +3918,7 @@ const GarminCard=({showToast})=>{
         <div style={{fontSize:12,lineHeight:1.7,marginBottom:10}}>
           <div>Connected{st.athlete&&st.athlete!=='0'?' ('+st.athlete+')':''} · last sync <b className="garmin-status" style={{color:st.error?'var(--org)':'var(--grn)'}}>{st.lastSync?fmtWhen(st.lastSync):'not yet'}</b></div>
           {last&&<div className="garmin-last" style={{color:'var(--t2)'}}>{fmtDate(last.d+'T12:00:00')}: {line||'no sleep or HRV yet'}</div>}
+          {!garminNightIn(days)&&<div className="garmin-wait" style={{color:'var(--t2)',lineHeight:1.5,marginTop:2}}>Last night isn't in yet — IronClad looks again every 15 minutes while it's open. Opening the Garmin Connect app sends it from your watch.</div>}
         </div>
         {errLine}
         <button className="btn btn-g" style={{width:'100%',marginBottom:8}} disabled={!!busy} onClick={garminNow}>{busy==='sync'?'Updating…':'Update Garmin Data'}</button>
@@ -4270,13 +4293,14 @@ const App=()=>{
   },[]);
   // Cloud backup in the background: on open, when brought back to the front, and when signal returns.
   // Sync: on open, back at the front, signal back, every minute while open, and on the way out.
+  // Garmin: the same times; garminSync decides whether it's due (15 minutes while last night isn't in yet).
   useEffect(()=>{
     const front=()=>{if(document.visibilityState==='visible'){cloudAuto('daily');garminSync(false).catch(()=>{})}};
     const vis=()=>{front();syncSoon(document.visibilityState==='visible'?'front':'hide',document.visibilityState==='visible'?300:0)};
     const online=()=>{cloudAuto('daily');garminSync(false).catch(()=>{});syncSoon('online',300)};
     const t=setTimeout(front,1500);
     syncSoon('open',200);
-    const poll=setInterval(()=>{if(document.visibilityState==='visible')syncSoon('poll',0)},60000);
+    const poll=setInterval(()=>{if(document.visibilityState==='visible'){syncSoon('poll',0);garminSync(false).catch(()=>{})}},60000);
     document.addEventListener('visibilitychange',vis);window.addEventListener('online',online);
     return()=>{clearTimeout(t);clearInterval(poll);document.removeEventListener('visibilitychange',vis);window.removeEventListener('online',online)};
   },[]);

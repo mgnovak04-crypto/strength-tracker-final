@@ -43,7 +43,8 @@ const lday = (t) => { const d = new Date(t); return d.getFullYear() + '-' + Stri
 const garminDays = () => {
   const out = [];
   for (let i = 20; i >= 1; i--) out.push({ d: lday(Date.now() - i * 86400000), sleep: 7.5, hrv: 55, rhr: 50 });
-  out.push({ d: lday(Date.now()), sleep: 5.5, sleepScore: 48, hrv: 44, rhr: 57 });
+  // noNight: the watch hasn't synced last night yet — today's record only has steps so far
+  out.push(MOCK.garmin.noNight ? { d: lday(Date.now()), steps: 800 } : { d: lday(Date.now()), sleep: 5.5, sleepScore: 48, hrv: 44, rhr: 57 });
   return out;
 };
 mockReset();
@@ -158,6 +159,7 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
   const fresh = async (seed, opts = {}) => {
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, permissions: ['clipboard-read', 'clipboard-write'] });
     if (opts.cloud) await ctx.addInitScript(`window.__IC_CLOUD__ = { url: ${JSON.stringify(CLOUD_BASE)}, key: 'test-key' };`);
+    if (opts.clock) await ctx.clock.install(); // time runs as normal, and page.clock.fastForward can skip ahead
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
@@ -1209,6 +1211,9 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     await age(5);
     await page.evaluate(() => garminSync(false));
     assert(MOCK.garminCalls.length === n2, 'background sync while Garmin is not connected');
+    await age(25);
+    await page.evaluate(() => garminSync(false));
+    assert(MOCK.garminCalls.length === n2 + 1, 'a copy without Garmin never looked again (it may have been connected on the other copy)');
     const r = await page.evaluate(() => {
       const w = [...Array(10)].map((_, i) => ({ d: localDay(Date.now() - (i + 2) * 86400000), hrv: 55, rhr: 50, sleep: 7.5 }));
       w.push({ d: localDay(Date.now() - 86400000), sleep: 4.5, hrv: 30, rhr: 65 });
@@ -1220,6 +1225,53 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
     await page.locator('button', { hasText: 'Sign Out' }).click();
     await page.waitForSelector('.garmin-hint');
     assert(await page.evaluate(() => localStorage.getItem('ic17_garminState') === null), 'Garmin link status kept after sign-out');
+    assert(errors.length === 0, 'page errors: ' + errors.join('; '));
+    await ctx.close();
+  });
+
+  await test('Garmin: until last night is in, the app looks every 15 minutes, also while it stays open; then every 4 hours; the Today card updates by itself', async () => {
+    mockReset();
+    Object.assign(MOCK.garmin, { linked: true, key: 'iv-good-key', noNight: true });
+    const { ctx, page, errors } = await fresh(oneWorkout, { cloud: true, clock: true });
+    await tab(page, 'Settings');
+    await cloudLogin(page);
+    await page.waitForSelector('.garmin-wait'); // today's record only has steps: last night isn't in yet
+    await tab(page, 'Workout');
+    const line = () => page.locator('.garmin-line').innerText();
+    assert((await line()) === 'Garmin, yesterday: Sleep 7h30 · HRV 55 · RHR 50', 'a record for today without the night hid yesterday\'s: ' + (await line()));
+    const age = (min) => page.evaluate((min) => { const s = JSON.parse(localStorage.getItem('ic17_garminState')); s.lastSync = s.tried = Date.now() - min * 60000; localStorage.setItem('ic17_garminState', JSON.stringify(s)); }, min);
+    const minute = () => page.clock.fastForward(61000); // a minute goes by with the app open
+    const fetched = async (n, msg) => { await waitFor(() => MOCK.garminCalls.length === n, msg); await waitFor(() => page.evaluate(() => !garminBusy), 'Garmin fetch still running'); };
+    await waitFor(() => page.evaluate(() => !garminBusy), 'Garmin fetch still running');
+    const n1 = MOCK.garminCalls.length;
+    await age(12); await minute(); await page.waitForTimeout(500);
+    assert(MOCK.garminCalls.length === n1, 'looked again within 15 minutes');
+    await age(16); await minute();
+    await fetched(n1 + 1, 'did not look again after 15 minutes while last night is missing');
+    MOCK.garmin.noNight = false; // the watch syncs
+    await age(16); await minute();
+    await fetched(n1 + 2, 'did not look again while the app stayed open');
+    await waitFor(async () => (await line()) === 'Garmin: Sleep 5h30 · HRV 44 (−20%) · RHR 57 (+7)', 'the Today card did not update by itself');
+    await age(16); await minute(); await page.waitForTimeout(500);
+    assert(MOCK.garminCalls.length === n1 + 2, 'kept looking every 15 minutes once last night was in');
+    await age(4 * 60 + 1); await minute();
+    await fetched(n1 + 3, 'stopped looking every 4 hours');
+    await tab(page, 'Settings');
+    assert((await page.locator('.garmin-wait').count()) === 0, 'still says last night isn\'t in');
+    // "In" means what your nights usually have: pieces of a night can come in minutes apart
+    const nightIn = await page.evaluate(() => {
+      const past = (rec) => [...Array(10)].map((_, i) => Object.assign({ d: localDay(Date.now() - (i + 1) * 86400000) }, rec));
+      const t = localDay(), full = { sleep: 7.5, hrv: 55, rhr: 50 };
+      return [
+        garminNightIn([...past(full), { d: t, sleep: 6 }]),                       // HRV and resting HR still to come
+        garminNightIn([...past(full), { d: t, sleep: 6, hrv: 50, rhr: 52 }]),
+        garminNightIn([...past({ sleep: 7.5, rhr: 50 }), { d: t, sleep: 6, rhr: 52 }]), // a watch without HRV
+        garminNightIn([{ d: t, rhr: 52 }]),                                       // nothing to go by yet: anything counts
+        garminNightIn([...past(full), { d: t, steps: 900 }]),
+        garminNightIn(past(full)),
+      ];
+    });
+    assert(JSON.stringify(nightIn) === '[false,true,true,true,false,false]', 'last night in: ' + JSON.stringify(nightIn));
     assert(errors.length === 0, 'page errors: ' + errors.join('; '));
     await ctx.close();
   });

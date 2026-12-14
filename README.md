@@ -48,8 +48,11 @@ How it works:
 3. Paste them into the app and tap **Connect Garmin**.
 
 - The `ironclad-garmin` Edge Function (`supabase/functions/ironclad-garmin/`) checks the key with intervals.icu once, then keeps it in `public.ironclad_garmin_links`. That table has row-level security with no client policies, so no phone or user token can read it; only the function can, with the project's secret key. The key is never stored on the phone or in backups.
-- The app syncs when it opens, at most every 4 hours, or with **Update Garmin Data**. It keeps six weeks of nights in `ic17_wellness`, which is part of backups.
-- Readiness compares last night with your own previous four weeks. Under 6.5 h of sleep, HRV 10%+ below your normal, or resting HR 4+ bpm above it each lower the score, by at most 30 in total. A night that hasn't synced yet is shown but not scored.
+- The app checks for new data when it opens, comes back to the front or gets signal back, and every minute while it's open. Until last night is in, it fetches every 15 minutes; once it's in, every 4 hours. **Update Garmin Data** fetches straight away. "In" means today's record has what your nights usually have: each of sleep, HRV and resting HR that most of the previous two weeks had.
+- The data comes from your watch through Garmin Connect and intervals.icu, so it arrives a few minutes after your watch syncs. Opening the Garmin Connect app makes the watch sync.
+- If Garmin isn't connected, a copy checks once a day, in case you connected it on your other copy.
+- Six weeks of nights are kept in `ic17_wellness`, which is part of backups and syncs between copies.
+- Readiness compares last night with your own previous four weeks. Under 6.5 h of sleep, HRV 10%+ below your normal, or resting HR 4+ bpm above it each lower the score, by at most 30 in total. Until last night has synced, yesterday's night is shown but not scored. The Today card updates by itself when new data arrives.
 - Deploy the function with `verify_jwt = false`: it checks the caller's Supabase session itself, which works with both the legacy and the new API keys.
 
 ## Coach
